@@ -1,0 +1,6 @@
+# Bexar scripts from thread T-01a22c86-d3af-7493-9a82-bc6298134b1f
+
+This thread swept permit packets in Castle Hills, Hollywood Park and Selma (Asana 1220942327964311; prefixes CH-PKT, HP-PKT, SELMA-PKT). The site discovery itself was done with ad-hoc curl/grep one-liners against CivicPlus Archive/AgendaCenter and the WordPress media API, which were not saved as files. The two scripts below are all the code files this orb wrote. Requirements: curl, poppler-utils (pdftotext), python3.
+
+- `permit-packets/fetch.sh`: Politely downloads one public city PDF (2 s pacing) to raw/<city>/<name>.pdf and appends a receipt row (name, URL, UTC time, HTTP status, sha256, bytes) to raw/<city>/receipts.csv. Usage: `fetch.sh <city> <name> <url>`. Serves: municipal permit packets, Castle Hills / Hollywood Park / Selma (CH-PKT, HP-PKT, SELMA-PKT).
+- `permit-packets/parse_hp_master.py`: Parses a Hollywood Park "PROJECT MASTER REPORT" PDF (permit-software export) into CSV rows (city, address, permit_number with HP-PKT- prefix, type = description / first work segment, issue date, source_url, page). Keeps building and improvement permits only. Drops pet, pool pass, tree, sign, alarm, backflow and C of O entries. Never outputs names. Usage: `python3 -I parse_hp_master.py <pdf> <source_url> <out.csv>`. Serves: Hollywood Park permit packets (HP-PKT).

@@ -1,0 +1,196 @@
+#!/usr/bin/env python3
+"""Clerk track runner: prepared ZIP -> transformed, seeded, validated property output, on all cores.
+
+Per property (worker): Elephant CLI 2 `transform --offline` with the vendored Clerk handler
+(vendor/oracle-bexar/clerk/handler.js, data group County) on the private pinned schema cache, then
+the Seed group exactly as the pilot's tools/assemble_seed.py writes it (address_has_parcel, address =
+unnormalized_address only, because `Bexar` is not in the county enums), with the pinned manifest's
+Seed CID. Per batch: one `validate --offline` against the same pinned lexicon.
+
+Writes under <out>:
+  props/<shard>/<prop_id>.zip    valid output (data/*.json, the layout validate/hash/merge read)
+  invalid/<prop_id>.zip          output that failed validation (kept)
+  ledger.jsonl                   one line per finished property (resume key), with file counts
+  errors.jsonl                   every transform or validation error
+  progress.json                  every 30 s
+
+Why not runner/convert.py: it pins the macOS arm64 CLI binary's sha256, caps workers at 8, needs
+_work/published.sqlite (not on this machine) and validates online. This runner keeps its batch,
+ledger, resume and pinned-cache rules, with the Linux build of the same commit.
+
+Usage: run --prepared <dir> --out <dir> [--workers N] [--batch B]
+"""
+import argparse, collections, concurrent.futures as cf, csv, hashlib, json, os, shutil, subprocess, sys, time, zipfile
+
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.abspath(__file__))
+HANDLER = os.path.join(HERE, "..", "..", "vendor", "oracle-bexar", "clerk", "handler.js")
+CLI = os.environ.get("ELEPHANT_CLI", os.path.join(HOME, "bexar-data", "bin", "elephant-cli"))
+CLI_BUILD = "94db3af645d575a43462f3249978415585a271f0"
+CLI_SHA256 = "fb69fd588b09d729613ec6f1040ffd36284803bf018913e5c0cd081259edaf1b"   # x86_64-unknown-linux-gnu
+PINNED = os.path.join(HOME, "bexar-data", "converted", "_work", "schema-cache-pinned")
+PINNED_MANIFEST_SHA256 = "7084b9334e66eb525d729e2d399f7216960abf30900081aaed194210be760640"
+ENV = {**os.environ, "TOKIO_WORKER_THREADS": "1", "RAYON_NUM_THREADS": "1",
+       "ELEPHANT_SCHEMA_CACHE_DIR": PINNED, "ELEPHANT_OFFLINE": "1"}
+ZT = (1980, 1, 1, 0, 0, 0)
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def cli(args, timeout=600):
+    return subprocess.run([CLI] + args + ["--offline", "--schema-cache", PINNED], capture_output=True, text=True,
+                          timeout=timeout, env=ENV)
+
+
+def add_seed(prep, d, seed_cid):
+    with zipfile.ZipFile(prep) as z:
+        parcel, address = json.loads(z.read("parcel.json")), json.loads(z.read("address.json"))
+    w = lambda n, o: open(os.path.join(d, n), "w").write(json.dumps(o, indent=2))
+    w("parcel.json", {"parcel_identifier": parcel["parcel_identifier"], "source_http_request": parcel["source_http_request"],
+                      "request_identifier": parcel["request_identifier"]})
+    w("address.json", {"unnormalized_address": address["unnormalized_address"], "source_http_request": address["source_http_request"],
+                       "request_identifier": address["request_identifier"]})
+    w("address_has_parcel.json", {"from": {"/": "./address.json"}, "to": {"/": "./parcel.json"}})
+    w(f"{seed_cid}.json", {"label": "Seed", "relationships": {"address_has_parcel": {"/": "./address_has_parcel.json"}}})
+
+
+def counts(d):
+    c = collections.Counter()
+    for f in os.listdir(d):
+        if f.startswith("relationship_"):
+            c["relationship"] += 1
+        else:
+            c[f.rsplit("_", 1)[0].rsplit("_", 1)[0] if f.startswith(("person_", "company_")) else f.rsplit("_", 1)[0]] += 1
+    return {k: c[k] for k in ("sales_history", "deed", "file", "person", "company", "relationship")}
+
+
+def batch(items, stage, out, pkg, seed_cid):
+    os.makedirs(stage, exist_ok=True)
+    vdir = os.path.join(stage, "v")
+    os.makedirs(vdir)
+    res = {}
+    for pid, prep in items:
+        try:
+            tz = os.path.join(stage, pid + ".t.zip")
+            r = cli(["transform", "--input-zip", prep, "--transform-zip", pkg, "--data-group", "County", "--output-zip", tz])
+            if r.returncode != 0:
+                raise RuntimeError("transform: " + (r.stderr or r.stdout)[-400:])
+            d = os.path.join(vdir, pid)
+            os.makedirs(d)
+            with zipfile.ZipFile(tz) as z:
+                for n in z.namelist():
+                    if n.startswith("data/") and n.endswith(".json"):
+                        open(os.path.join(d, n[5:]), "wb").write(z.read(n))
+            os.remove(tz)
+            if not os.path.exists(os.path.join(d, "deed_1.json")):
+                raise RuntimeError("handler wrote no deed")
+            add_seed(prep, d, seed_cid)
+            res[pid] = {"status": "transformed", **counts(d)}
+        except Exception as e:
+            shutil.rmtree(os.path.join(vdir, pid), ignore_errors=True)
+            res[pid] = {"status": "transform_failed", "error": str(e)[-400:]}
+    errs = collections.defaultdict(list)
+    ok = [p for p, r in res.items() if r["status"] == "transformed"]
+    if ok:
+        csvp = os.path.join(stage, "errors.csv")
+        r = cli(["validate", vdir, "--output-csv", csvp], timeout=1800)
+        rows = list(csv.DictReader(open(csvp, newline=""))) if os.path.exists(csvp) else []
+        for row in rows:
+            errs[row["property_cid"]].append({k: row[k][:300] for k in ("file_path", "error_path", "error_message", "currentValue")})
+        if r.returncode not in (0, 1) or (r.returncode == 1 and not rows):
+            raise RuntimeError("validate exit %d: %s" % (r.returncode, (r.stderr or r.stdout)[-400:]))
+    for pid in ok:
+        src = os.path.join(vdir, pid)
+        if errs.get(pid):
+            res[pid].update(status="invalid", errors=errs[pid][:50], error_rows=len(errs[pid]))
+            dst = os.path.join(out, "invalid", pid + ".zip")
+        else:
+            res[pid]["status"] = "valid"
+            dst = os.path.join(out, "props", pid[-3:].rjust(3, "0"), pid + ".zip")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with zipfile.ZipFile(dst + ".tmp", "w") as z:
+            for f in sorted(os.listdir(src)):
+                zi = zipfile.ZipInfo("data/" + f, ZT)
+                zi.compress_type = zipfile.ZIP_DEFLATED
+                z.writestr(zi, open(os.path.join(src, f), "rb").read())
+        os.replace(dst + ".tmp", dst)
+    shutil.rmtree(stage, ignore_errors=True)
+    return res
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--prepared", required=True)
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--workers", type=int, default=os.cpu_count())
+    ap.add_argument("--batch", type=int, default=400)
+    a = ap.parse_args()
+    if sha256(CLI) != CLI_SHA256:
+        sys.exit(f"{CLI} is not the linux build of {CLI_BUILD}")
+    man = os.path.join(PINNED, "manifest.json")
+    if sha256(man) != PINNED_MANIFEST_SHA256:
+        sys.exit("pinned manifest sha256 differs")
+    manifest = json.load(open(man))
+    missing = [v["ipfsCid"] for v in manifest.values() if not os.path.exists(os.path.join(PINNED, v["ipfsCid"] + ".json"))]
+    if missing:
+        sys.exit(f"pinned cache lacks {len(missing)} schemas")
+    seed_cid = manifest["Seed"]["ipfsCid"]
+    os.makedirs(a.out, exist_ok=True)
+    pkg = os.path.join(a.out, "clerk-handler.zip")
+    with zipfile.ZipFile(pkg + ".tmp", "w") as z:
+        zi = zipfile.ZipInfo("handler.js", ZT)
+        z.writestr(zi, open(HANDLER, "rb").read())
+    os.replace(pkg + ".tmp", pkg)
+    ledger_p = os.path.join(a.out, "ledger.jsonl")
+    done = {}
+    if os.path.exists(ledger_p):
+        for l in open(ledger_p):
+            if l.endswith("\n"):
+                r = json.loads(l)
+                done[r["id"]] = r["status"]
+    todo = []
+    for sh in sorted(os.listdir(a.prepared)):
+        for f in sorted(os.listdir(os.path.join(a.prepared, sh))):
+            if f.endswith(".zip") and f[:-4] not in done:
+                todo.append((f[:-4], os.path.join(a.prepared, sh, f)))
+    total = len(done) + len(todo)
+    ledger = open(ledger_p, "a", buffering=1)
+    errors = open(os.path.join(a.out, "errors.jsonl"), "a", buffering=1)
+    stage_root = os.path.join(a.out, "_stage")
+    shutil.rmtree(stage_root, ignore_errors=True)
+    st = collections.Counter(done.values())
+    t0, last = time.time(), 0
+    batches = [todo[i:i + a.batch] for i in range(0, len(todo), a.batch)]
+    with cf.ProcessPoolExecutor(a.workers) as ex:
+        futs = {ex.submit(batch, b, os.path.join(stage_root, f"b{i}"), a.out, pkg, seed_cid): b for i, b in enumerate(batches)}
+        for f in cf.as_completed(futs):
+            res = f.result()
+            for pid, r in res.items():
+                ledger.write(json.dumps({"id": pid, **{k: v for k, v in r.items() if k != "errors"}}) + "\n")
+                if r.get("errors") or r.get("error"):
+                    errors.write(json.dumps({"id": pid, "status": r["status"], "errors": r.get("errors") or r.get("error")}) + "\n")
+                st[r["status"]] += 1
+            if time.time() - last > 30:
+                n = sum(st.values())
+                rate = (n - len(done)) / max(1, time.time() - t0)
+                json.dump({"updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "total": total, "done": n,
+                           "status": dict(st), "per_s": round(rate, 1),
+                           "eta_min": round((total - n) / max(rate, 1e-9) / 60, 1)}, open(os.path.join(a.out, "progress.json"), "w"))
+                last = time.time()
+    shutil.rmtree(stage_root, ignore_errors=True)
+    summary = {"total": total, "status": dict(st), "seconds": round(time.time() - t0, 1), "workers": a.workers,
+               "cli": {"version": "2.0.0-alpha.0", "build": CLI_BUILD, "sha256": CLI_SHA256},
+               "lexicon_manifest_sha256": PINNED_MANIFEST_SHA256, "seed_cid": seed_cid,
+               "county_cid": manifest["County"]["ipfsCid"], "handler_sha256": sha256(HANDLER)}
+    json.dump(summary, open(os.path.join(a.out, "run-summary.json"), "w"), indent=1)
+    print(json.dumps(summary))
+
+
+if __name__ == "__main__":
+    main()

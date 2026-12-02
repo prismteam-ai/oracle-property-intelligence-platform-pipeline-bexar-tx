@@ -1,0 +1,11 @@
+import { launch, freshContext } from './profile.mjs';
+import fs from 'fs';
+const b = await launch(); const ctx = await freshContext(b); const p = await ctx.newPage();
+await p.goto(`https://aca-prod.accela.com/COSA/Cap/CapHome.aspx?module=PublicWorks&TabName=PublicWorks`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+await p.evaluate(()=>{const a=document.querySelector('input[id$="txtGSStartDate"]'),b=document.querySelector('input[id$="txtGSEndDate"]');a.value='12/01/2020';b.value='12/31/2020';});
+const btn = p.locator('a[id$="btnNewSearch"]'); console.log('btn', await btn.count());
+await btn.click(); await p.waitForTimeout(15000);
+const txt = await p.locator('body').innerText(); fs.writeFileSync('/tmp/aca-dbg.txt', txt);
+const html = await p.content(); fs.writeFileSync('/tmp/aca-dbg.html', html);
+console.log(txt.slice(0, 3000));
+await b.close();

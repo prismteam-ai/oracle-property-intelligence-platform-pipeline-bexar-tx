@@ -1,0 +1,14 @@
+(async()=>{const sl=ms=>new Promise(r=>setTimeout(r,ms));
+const out=[];
+const seen=new Set();const btns=[...document.querySelectorAll('button.e-flat')].filter(b=>{const r=b.closest('tr');if(!r)return false;const t=r.innerText.trim();if(!/^\d+$/.test(t)||seen.has(t))return false;seen.add(t);return true;});
+for(let i=0;i<btns.length;i++){const row=btns[i].closest('tr');const pid=row?row.innerText.trim():'';
+ btns[i].click(); let d=null; for(let k=0;k<40&&!d;k++){await sl(100);d=document.querySelector('[role=dialog]');}
+ if(!d){out.push({pid,err:'nodialog'});continue;}
+ for(let k=0;k<40&&!/Zoning|Lot/.test(d.innerText);k++) await sl(100); await sl(300);
+ const ref=d.innerText.replace(/\s+/g,' ');
+ const tab=[...d.querySelectorAll('.e-tab-text')].find(t=>t.innerText.trim()=='Legal'); if(tab) (tab.closest('.e-toolbar-item')||tab).click();
+ let leg=''; for(let k=0;k<30;k++){await sl(100); leg=d.innerText; if(/Legal Desc/.test(leg)) break;}
+ out.push({pid,ref,legal:leg.replace(/\s+/g,' ')});
+ d.querySelector('button').click(); for(let k=0;k<30&&document.querySelector('[role=dialog]');k++) await sl(100);
+}
+return JSON.stringify({n:btns.length,out});})()

@@ -1,0 +1,10 @@
+#!/bin/bash
+# every MGO city with its part-6/7 settings into subdir $1 (base pi236 for the part-7 cities, pi214 for the part-6 ones as staged)
+N=~/bexar-in/next; S=/home/user/workspace/.amp/in/orb-backup; OUTD=$1; PY=~/bexar-data/venv/bin/python3
+OP_EXTRA="MGO_DEMOLITION_REVIEW=$N/mgo-olmospark/demolition-review.tsv" HCV_EXTRA="MGO_DEMOLITION_REVIEW=$N/mgo-hcv/demolition-review.tsv MGO_DEMOLITION_TYPES=Demo" bash $S/mgo_all.sh $OUTD MGO_SUFFIX_RULE=1
+cd /tmp
+MGO_JURISDICTION_ID=216 MGO_PI=$HOME/bexar-data/atlas/pi236 MGO_CITY_DIR=leon-valley MGO_PREFIX=LV MGO_ZIPS=78238,78240 MGO_CITY_NAME="LEON VALLEY" MGO_HOLD_STATUSES="Closed,Pending Inspections" MGO_SAME_PERMIT_HOST=leonvalleytexas.gov,web.archive.org MGO_SUFFIX_RULE=1 MGO_DEMOLITION_REVIEW=$N/mgo-leonvalley/demolition-review.tsv MGO_DEMOLITION_TYPES="Building - Demolition (only) (Residential),Building - Demolition (only) (Commercial)" $PY -I $S/mgo_city_link.py $N/mgo-leonvalley/x $N/mgo-leonvalley/$OUTD > $N/mgo-leonvalley/$OUTD.log 2>&1; echo "lv $?"
+MGO_JURISDICTION_ID=139 MGO_PI=$HOME/bexar-data/atlas/pi236 MGO_CITY_DIR=olmos-park MGO_PREFIX=OP MGO_ZIPS=78212,78209 MGO_CITY_NAME="OLMOS PARK" MGO_SAME_PERMIT_HOST=olmosparktx.api.civicclerk.com MGO_SUFFIX_RULE=1 MGO_DEMOLITION_REVIEW=$N/mgo-olmospark/demolition-review.tsv $PY -I $S/mgo_city_link.py $N/mgo-olmospark-redo/x $N/mgo-olmospark-redo/$OUTD > $N/mgo-olmospark-redo/$OUTD.log 2>&1; echo "opredo $?"
+MGO_JURISDICTION_ID=420 MGO_PI=$HOME/bexar-data/atlas/pi236 MGO_CITY_DIR=cibolo MGO_PREFIX=CIB MGO_ZIPS=78108 MGO_CITY_NAME="CIBOLO" MGO_SUFFIX_RULE=1 $PY -I $S/mgo_city_link.py $N/mgo-cibolo/x $N/mgo-cibolo/$OUTD > $N/mgo-cibolo/$OUTD.log 2>&1; echo "cib $?"
+for d in mgo-liveoak mgo-alamoheights mgo-terrellhills mgo-windcrest mgo-shavanopark mgo-olmospark mgo-hcv mgo-leonvalley mgo-olmospark-redo mgo-cibolo; do
+  cmp -s $N/$d/sfx/links.jsonl $N/$d/$OUTD/links.jsonl && echo "$d links SAME $(wc -l < $N/$d/$OUTD/unlinked_unmatched.jsonl) unmatched" || echo "$d links DIFF"; done

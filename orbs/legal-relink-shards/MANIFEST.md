@@ -1,0 +1,9 @@
+# Bexar County, TX scripts from orb thread T-a19319fa-bdb0-432b-b529-7a61c6562dcc
+
+Source/data group for all files: SA Legacy Permit Data Portal (https://legacypermitdataportal.sanantonio.gov/) legal-description relink lookups (NCB/BLK/LOT by A/P number), shards C, A2 and B2.
+These are supervisors around the shard tarballs' own `scripts/pull.py` (with `rec_js.txt`, `addr.py`, `analyze.py`, `legal_norm.py`). Those were provided and run unchanged, so they aren't included here. Credentials come from the FILEBASE_ACCESS_KEY and FILEBASE_SECRET_KEY environment variables.
+
+- `legal-relink/relink_watchdog.py`: supervises `pull.py --workers 1` for one shard dir. After a 3-consecutive-failure stop, it waits 120 s and resumes. HANG: if no new row arrives for 10 min, it restarts pull.py. SLOW: if the rolling p50 of the last 20 lookups goes over 17 s, it pauses 30/60/120 min with a one-lookup probe after each, resumes if the probe is under 10 s, and stops for good after 3 slow pauses in a row. It stops for good on block or challenge text. Group: legal-relink, all shards.
+- `legal-relink/relink_shard.sh`: `relink_shard.sh <shard dir>` runs one shard under relink_watchdog.py. When the shard is complete, it packs `data/raw_full.jsonl` and `receipts_full.jsonl` into `legal-relink-<shard>-out.tgz` and uploads it to Filebase `transfer/`, then idles so the service isn't restarted. Group: legal-relink, generic (used for shard B2).
+- `legal-relink/relink_a2.sh`: the same runner as relink_shard.sh, hard-wired to shard A2 (the version that ran A2). Group: legal-relink, shard A2.
+- `legal-relink/relink_chain.sh`: the original sequencer. It waited for shard C's watchdog to exit, packed and uploaded C, then ran A2 under the earlier watchdog. It was replaced by relink_a2.sh when the slow-pause rule was added. Group: legal-relink, shards C and A2.

@@ -1,0 +1,12 @@
+terms_acceptance_log:
+  - url: https://www.mgoconnect.org/cp/search
+    condition_accepted: MGO account login
+    approved_by: Utku Ozdil + team
+    date: 2026-11-30
+  - url: https://www.mgoconnect.org/cp/search (Helotes JID 159)
+    note: probe 2026-12-01T20:53Z, one search, still gated ('Please associate a contractor license to your account to search'); no harvest
+  - url: https://www.mgoconnect.org/cp/search (Helotes JID 159)
+    condition_accepted: MGO account login (account admin@prismteam.ai); access-escalation #465
+    approved_by: Utku Ozdil (owner signed in himself and approved Helotes access)
+    date: 2026-12-01
+    note: no contractor license attached; the gate cleared after setting the session's Current Jurisdiction to Helotes via Home > Change Jurisdiction. Account otherwise unchanged.

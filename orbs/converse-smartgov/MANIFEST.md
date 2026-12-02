@@ -1,0 +1,9 @@
+# Bexar scripts from thread T-01a22c6d-831a-76ca-aae6-591f49df97cd
+
+Source/data group for all files: **Converse, TX SmartGov building permits** (ci-converse-tx.smartgovcommunity.com, issued 2025-09-09 onward). Delivered to the builder thread as CONVERSE-SG (`converse-sg.tgz`, sha256 050efbd8…1fce). No secrets; all scripts use only the public portal.
+
+| Path | What it does | Source / data group |
+|---|---|---|
+| `converse-smartgov/harvest.py` | Harvester. Runs the portal's own advanced search (`POST /ApplicationPublic/ApplicationSearchAdvanced/Search` and `/SearchPage`, `Module=Permitting`, `IssuedOn` one day per query) for every day from 2025-09-09 to an end date, one worker with a ~4–5 s gap, sends the JS-generated `__submitFormValidator__`, stops on any non-200 or unexpected page, saves raw HTML plus a receipt per request (url, method, params, captured_at, http_status, bytes, sha256) to `receipts.jsonl`, and resumes from `days-done.txt`. Usage: `python3 harvest.py <out-dir> [YYYY-MM-DD end]`, env `GAP`. Ran as orb service `converse-sg`. | Converse SmartGov permits |
+| `converse-smartgov/parse.py` | Parser and type filter. Reads the harvested search pages and receipts, extracts permit number, record GUID, application type, status/date, issued day, site address and detail URL with per-row source sha256/URL/params, keeps building/trade permit types and drops garage sales, rentals, signs, ROW, CO, plats, etc. Writes `all-permits.csv`, `building-permits.csv` and `summary.json`. Usage: `python3 parse.py <out-dir>`. | Converse SmartGov permits |
+| `converse-smartgov/val.py` | Prints one `__submitFormValidator__` value in the same shape as SmartGov's `FormSupport.requestVerificationString`; used for the manual curl probes before harvest.py (which has the same logic inline). | Converse SmartGov permits (probe helper) |

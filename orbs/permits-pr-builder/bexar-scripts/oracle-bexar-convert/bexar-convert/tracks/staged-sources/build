@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""staged-sources build: staged first-permit sources -> scope -> dedupe -> one prepared ZIP per property.
+
+  build <sources.json> <work-dir>
+
+<sources.json> names each source's staged files (see README.md); lib/sources.py loads them (receipt
+sha256 checks, scope, PII withheld) and links them (TDHCA and Olmos Park by address, lib/linker.py;
+the others carry the sender's BCAD link). Then:
+  - a record is dropped when its BCAD account has no published County record (not on the roll);
+  - a numbered record is dropped when its number is already published on the same property, and a
+    San Antonio record (Demo_Permits, ROW) also when its number is published on any property;
+  - one record per (jurisdiction, record key).
+Env as buildsa-permits: BEXAR_ATLAS_DIR, BEXAR_SEEDS, BEXAR_SITUS_TSV, BEXAR_LEXICON_DIR,
+BEXAR_PUBLISHED_PI_DIR (property_improvement.parquet + parcel.parquet of the group appended to).
+Writes only inside <work-dir>: prepared/*.zip, links.jsonl, unlinked.jsonl, dropped.jsonl,
+build-report.json. Prints one JSON summary line on stdout.
+"""
+import collections
+import json
+import os
+import sys
+import time
+import zipfile
+
+import pyarrow.parquet as pq
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "lib"))
+sys.path.insert(0, os.path.join(HERE, "..", "city-permits", "lib"))
+import linker  # noqa: E402
+import published_local  # noqa: E402
+import sources  # noqa: E402
+
+DATA = os.path.expanduser("~/bexar-data")
+ATLAS = os.environ["BEXAR_ATLAS_DIR"]
+SEEDS = os.environ.get("BEXAR_SEEDS", os.path.join(ATLAS, "published-seeds.jsonl"))
+SITUS_TSV = os.environ.get("BEXAR_SITUS_TSV", os.path.join(ATLAS, "situs.tsv"))
+LEXICON = os.environ.get("BEXAR_LEXICON_DIR", os.path.join(DATA, "converted", "_work", "lexicon"))
+PUBLISHED_PI_DIR = os.environ["BEXAR_PUBLISHED_PI_DIR"]
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+SA_SOURCES = {"cosa-demolition", "cosa-row"}
+
+
+def write_zip(path, files):
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, v in files:
+            zi = zipfile.ZipInfo(n, date_time=ZIP_TIME)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            z.writestr(zi, v)
+    os.replace(tmp, path)
+
+
+def published(pi_dir):
+    """-> ({(pid, number)}, {number}) of the group the result is appended to."""
+    pc = pq.read_table(os.path.join(pi_dir, "parcel.parquet"), columns=["parcel_identifier", "property_cid"]).to_pydict()
+    cid2pid = dict(zip(pc["property_cid"], pc["parcel_identifier"]))
+    pi = pq.read_table(os.path.join(pi_dir, "property_improvement.parquet"), columns=["permit_number", "property_cid"]).to_pydict()
+    pairs, numbers = set(), set()
+    for n, c in zip(pi["permit_number"], pi["property_cid"]):
+        if n:
+            pairs.add((cid2pid.get(c), str(n)))
+            numbers.add(str(n))
+    return pairs, numbers
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: build <sources.json> <work-dir>", file=sys.stderr)
+        return 2
+    t0 = time.time()
+    cfg = json.load(open(argv[1]))
+    for v in cfg.values():
+        for k, x in list(v.items()):
+            if isinstance(x, str) and x.startswith("~"):
+                v[k] = os.path.expanduser(x)
+    work = os.path.abspath(argv[2])
+    prepared = os.path.join(work, "prepared")
+    os.makedirs(prepared, exist_ok=True)
+    lk = linker.Linker(SITUS_TSV)
+    pub_pairs, pub_numbers = published(PUBLISHED_PI_DIR)
+
+    rep = collections.Counter()
+    by_source = {}
+    linked = collections.defaultdict(list)
+    seen = set()
+    out = {n: open(os.path.join(work, n + ".tmp"), "w") for n in ("links.jsonl", "unlinked.jsonl", "dropped.jsonl")}
+    for name, load in sources.LOADERS.items():
+        if name not in cfg:
+            continue
+        recs, srep = load(cfg[name], lk)
+        by_source[name] = {"load": dict(sorted(srep.items())), "records": len(recs)}
+        st = collections.Counter()
+        for r in recs:
+            n, pid = r["permit_number"], r["pid"]
+            if pid is None:
+                st[f"unlinked:{r['rule']}"] += 1
+                out["unlinked.jsonl"].write(json.dumps({"source": r["source"], "key": r["source_record_id"], "reason": r["rule"]}) + "\n")
+                continue
+            why = ("duplicate_record" if (r["jurisdiction"], r["source_record_id"]) in seen
+                   else "already_published_on_property" if n and (pid, n) in pub_pairs
+                   else "sa_number_published_on_other_property" if n and r["source"] in SA_SOURCES and n in pub_numbers
+                   else None)
+            if why:
+                st[why] += 1
+                out["dropped.jsonl"].write(json.dumps({"source": r["source"], "key": r["source_record_id"], "pid": pid, "reason": why}) + "\n")
+                continue
+            seen.add((r["jurisdiction"], r["source_record_id"]))
+            st[f"linked:{r['rule']}"] += 1
+            linked[pid].append(r)
+            out["links.jsonl"].write(json.dumps({"source": r["source"], "key": r["source_record_id"], "pid": pid, "rule": r["rule"]}) + "\n")
+        by_source[name]["link"] = dict(sorted(st.items()))
+    for n, fh in out.items():
+        fh.close()
+        os.replace(os.path.join(work, n + ".tmp"), os.path.join(work, n))
+
+    pub = published_local.load(sorted(linked), SEEDS, os.path.join(ATLAS, "county_property.parquet"), LEXICON)
+    built, keep = [], set()
+    per_source_props = collections.defaultdict(set)
+    for pid in sorted(linked):
+        permits = sorted(linked[pid], key=lambda r: (r["source"], r["source_record_id"]))
+        if pid not in pub:
+            rep["properties_skipped_no_county_record"] += 1
+            rep["permits_skipped_no_county_record"] += len(permits)
+            continue
+        for r in permits:
+            r.pop("pid"), r.pop("rule")
+            per_source_props[r["source"]].add(pid)
+        rec = pub[pid]
+        write_zip(os.path.join(prepared, f"{pid}.zip"), [
+            ("parcel.json", json.dumps(rec["parcel"], indent=1)),
+            ("address.json", json.dumps(rec["address"], indent=1)),
+            ("captures.json", json.dumps({"captures": [
+                {"name": "permits", "path": "captures/permits.json"},
+                {"name": "property", "path": "captures/property.json"}]})),
+            ("captures/permits.json", json.dumps(permits, indent=1, sort_keys=True)),
+            ("captures/property.json", json.dumps(rec["property"], indent=1)),
+        ])
+        keep.add(f"{pid}.zip")
+        rep["permits_in_prepared"] += len(permits)
+        built.append({"pid": pid, "property_cid": rec["property_cid"], "permits": len(permits),
+                      "sources": sorted({r["source"] for r in permits})})
+    stale = 0
+    for f in os.listdir(prepared):
+        if f not in keep:
+            os.remove(os.path.join(prepared, f))
+            stale += 1
+    summary = {"track": "staged-sources", "sources": {k: v["records"] for k, v in by_source.items()},
+               "prepared_zips": len(keep), "permits_in_prepared": rep["permits_in_prepared"],
+               "properties_by_source": {k: len(v) for k, v in sorted(per_source_props.items())},
+               "properties_skipped_no_county_record": rep["properties_skipped_no_county_record"],
+               "permits_skipped_no_county_record": rep["permits_skipped_no_county_record"],
+               "stale_files_removed": stale, "seconds": round(time.time() - t0, 1)}
+    with open(os.path.join(work, "build-report.json.tmp"), "w") as f:
+        json.dump({"summary": summary, "by_source": by_source, "config": cfg,
+                   "inputs": {"atlas": ATLAS, "seeds": SEEDS, "situs_tsv": SITUS_TSV, "lexicon": LEXICON,
+                              "published_pi_dir": PUBLISHED_PI_DIR}, "built": built}, f, indent=1)
+    os.replace(os.path.join(work, "build-report.json.tmp"), os.path.join(work, "build-report.json"))
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

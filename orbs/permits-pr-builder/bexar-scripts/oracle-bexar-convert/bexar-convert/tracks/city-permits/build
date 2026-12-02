@@ -1,0 +1,185 @@
+#!/Users/utkuozdil/bexar-data/permits-venv/bin/python -I
+"""city-permits build: capture -> extract -> BCAD link -> one prepared ZIP per property.
+
+  build <capture-root> <work-dir>
+
+Reads only completed capture items (lib/extract_full.py: SmartGov details with receipt
+"ready": true and matching sha256; Leon Valley PDFs, Cloudpermit pages and SWQ pages with an
+HTTP 200 receipt whose sha256 matches the file). Needs pdfplumber + pyarrow (permits-venv).
+
+Pipeline (vendor/oracle-bexar/city-permits; see CHANGES.md):
+  1. extract  lib/extract_full.py (vendored parsers, full-capture file layout)
+  2. link     vendor link/link_bcad.py, unchanged, --atlas-tables = local Atlas county tables
+              (SWQ never linked, operator default)
+  3. prepare  prepare/build_inputs.py ZIP layout; Seed parcel/address from published-seeds.jsonl
+              and property from county_property.parquet with the published null rule
+              (lib/published_local.py); written <pid>.zip.tmp -> <pid>.zip
+Writes only inside <work-dir>: records.jsonl, link/{linked,unlinked,lookups}.jsonl,
+prepared/*.zip, build-report.json. Prints one JSON summary line on stdout.
+"""
+import collections
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENDOR = os.path.join(HERE, "..", "..", "vendor", "oracle-bexar", "city-permits")
+sys.path.insert(0, os.path.join(HERE, "lib"))
+import extract_full  # noqa: E402
+import published_local  # noqa: E402
+
+DATA = os.path.expanduser("~/bexar-data")
+ATLAS = os.environ.get("BEXAR_ATLAS_DIR", os.path.join(DATA, "atlas", "permits"))
+SEEDS = os.environ.get("BEXAR_SEEDS", os.path.join(DATA, "converted", "_work", "published-seeds.jsonl"))
+LEXICON = os.environ.get("BEXAR_LEXICON_DIR", os.path.join(DATA, "converted", "_work", "lexicon"))
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def handler_excluded_lv_types():
+    """Leon Valley project-type keys the vendored handler maps to EXCLUDE (read from handler.js)."""
+    js = open(os.path.join(VENDOR, "transform", "handler.js")).read()
+    return set(re.findall(r"^\s*(\w+): EXCLUDE,", js, re.M))
+
+
+def lv_type_key(raw):  # handler.js leonValleyTypeKey()
+    s = re.sub(r"\((Residential|Commercial|Temporary|R|C)\)\s*$", "", str(raw or ""), flags=re.I)
+    return re.sub(r"[^a-z0-9]", "", s.lower())
+
+
+def write_zip(path, files):
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, v in files:
+            zi = zipfile.ZipInfo(n, date_time=ZIP_TIME)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            z.writestr(zi, v)
+    os.replace(tmp, path)
+
+
+def write_json(path, obj, **kw):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, **kw)
+    os.replace(tmp, path)
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: build <capture-root> <work-dir>", file=sys.stderr)
+        return 2
+    t0 = time.time()
+    root, work = os.path.abspath(os.path.expanduser(argv[1])), os.path.abspath(os.path.expanduser(argv[2]))
+    if work == root or work.startswith(root + os.sep):
+        print("work-dir must be outside the capture root", file=sys.stderr)
+        return 2
+    os.makedirs(os.path.join(work, "link"), exist_ok=True)
+    prepared = os.path.join(work, "prepared")
+    os.makedirs(prepared, exist_ok=True)
+    try:
+        progress = json.load(open(os.path.join(root, "progress.json")))
+    except (OSError, ValueError):
+        progress = {}
+
+    # ---- 1. extract ----
+    stats, errors = collections.Counter(), []
+    records = os.path.join(work, "records.jsonl")
+    per_source = extract_full.extract(root, records + ".tmp", stats, errors)
+    os.replace(records + ".tmp", records)
+
+    # ---- 2. link (vendored, unchanged) ----
+    p = subprocess.run([sys.executable, "-I", os.path.join(VENDOR, "link", "link_bcad.py"), "--records", records,
+                        "--out-dir", os.path.join(work, "link"), "--atlas-tables", ATLAS],
+                       capture_output=True, text=True)
+    if p.returncode:
+        print(f"link_bcad failed: {p.stderr.strip().splitlines()[-1] if p.stderr.strip() else p.returncode}", file=sys.stderr)
+        return 1
+    link_stats = json.loads(p.stdout)
+
+    # ---- 3. prepare (build_inputs.py layout) ----
+    linked = [json.loads(l) for l in open(os.path.join(work, "link", "linked.jsonl"))]
+    by_pid = collections.defaultdict(list)
+    for r in linked:
+        by_pid[r["bcad"]["prop_id"]].append(r)
+    pub = published_local.load(sorted(by_pid), SEEDS, os.path.join(ATLAS, "county_property.parquet"), LEXICON)
+    excluded = handler_excluded_lv_types()
+    rep = collections.Counter()
+    built, keep, skipped_not_in_group, all_out_of_scope = [], set(), [], []
+    for pid in sorted(by_pid):
+        permits = by_pid[pid]
+        if pid not in pub:
+            skipped_not_in_group.append(pid)
+            rep["permits_skipped_not_in_county_group"] += len(permits)
+            continue
+        oos = [r for r in permits if r["source"] == "leon-valley-pdf" and lv_type_key(r["fields"].get("Project Type")) in excluded]
+        rep["permits_out_of_scope"] += len(oos)
+        if len(oos) == len(permits):
+            all_out_of_scope.append(pid)
+            continue
+        permits.sort(key=lambda r: (r["source"], r["jurisdiction"], r["source_record_id"]))
+        rec = pub[pid]
+        write_zip(os.path.join(prepared, f"{pid}.zip"), [
+            ("parcel.json", json.dumps(rec["parcel"], indent=1)),
+            ("address.json", json.dumps(rec["address"], indent=1)),
+            ("captures.json", json.dumps({"captures": [
+                {"name": "permits", "path": "captures/permits.json"},
+                {"name": "property", "path": "captures/property.json"}]})),
+            ("captures/permits.json", json.dumps(permits, indent=1, sort_keys=True)),
+            ("captures/property.json", json.dumps(rec["property"], indent=1)),
+        ])
+        keep.add(f"{pid}.zip")
+        rep["permits_in_prepared"] += len(permits)
+        built.append({"pid": pid, "property_cid": rec["property_cid"], "permits": len(permits),
+                      "sources": sorted({r["source"] for r in permits})})
+    stale = 0
+    for f in os.listdir(prepared):
+        if f not in keep:
+            os.remove(os.path.join(prepared, f))
+            stale += 1
+
+    # link stats keys: "<source>|<jurisdiction>|<linked or reason>"
+    by_reason = collections.Counter()
+    by_source = collections.defaultdict(collections.Counter)
+    for k, v in link_stats.items():
+        src, jur, what = k.split("|")
+        by_reason[what] += v
+        by_source[f"{src}|{jur}"][what] += v
+    unlinked_n = sum(v for k, v in by_reason.items() if k != "linked")
+    summary = {
+        "track": "city-permits",
+        "capture_root": root,
+        "capture_complete": progress.get("complete") is True,
+        "capture_phase": progress.get("phase"),
+        "input_rows": sum(per_source.values()),
+        "records_by_source": per_source,
+        "extract_errors": len(errors),
+        "linked": by_reason.get("linked", 0),
+        "ambiguous": by_reason.get("address_ambiguous", 0),
+        "unmatched": unlinked_n - by_reason.get("address_ambiguous", 0) - by_reason.get("swq_unlinked_operator_default", 0),
+        "swq_unlinked_operator_default": by_reason.get("swq_unlinked_operator_default", 0),
+        "out_of_scope": rep["permits_out_of_scope"],
+        "linked_properties": len(by_pid),
+        "skipped_not_in_county_group": len(skipped_not_in_group),
+        "skipped_all_permits_out_of_scope": len(all_out_of_scope),
+        "prepared_zips": len(built),
+        "permits_in_prepared": rep["permits_in_prepared"],
+        "stale_files_removed": stale,
+        "seconds": round(time.time() - t0, 1),
+    }
+    write_json(os.path.join(work, "build-report.json"), {
+        "summary": summary, "extract_stats": dict(sorted(stats.items())), "extract_errors": errors,
+        "link_stats": link_stats, "link_by_source": {k: dict(v) for k, v in sorted(by_source.items())},
+        "link_by_reason": dict(by_reason), "skipped_not_in_county_group": skipped_not_in_group,
+        "skipped_all_permits_out_of_scope": all_out_of_scope, "handler_excluded_lv_types": sorted(excluded),
+        "inputs": {"atlas": ATLAS, "seeds": SEEDS, "lexicon": LEXICON}, "built": built,
+        "unlinked_file": "link/unlinked.jsonl"}, indent=1)
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

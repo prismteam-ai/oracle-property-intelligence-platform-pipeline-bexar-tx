@@ -1,0 +1,11 @@
+#!/bin/bash
+# aws wrapper for Filebase; credentials from ~/.config/bexar (never printed)
+# The run2 CAR bucket object is copied early by orb service county-carobj; stage2.sh's own copy of the
+# same key waits for it and is skipped once it succeeded (no second 7.4 GB upload).
+if [ "$1 $2" = "s3 cp" ] && [[ "$4" == *"/atlas/TX/bexar/county/"*.car ]]; then
+  while [ -f ~/bexar-data/car-object.inprogress ]; do sleep 30; done
+  [ -f ~/bexar-data/car-object.uploaded ] && exit 0
+fi
+set -a; . ~/.config/bexar/.secrets-filebase.env; set +a
+export AWS_ACCESS_KEY_ID="$FILEBASE_ACCESS_KEY" AWS_SECRET_ACCESS_KEY="$FILEBASE_SECRET_KEY" AWS_DEFAULT_REGION=us-east-1
+exec ~/.local/bin/aws --endpoint-url https://s3.filebase.com "${@//\$BUCKET/$FILEBASE_BUCKET}"

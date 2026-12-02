@@ -1,0 +1,1460 @@
+# Bexar County, TX source catalog — STAGE 1 (readiness + gap discovery only).
+# Scope: fill only what is missing from the published Atlas groups (index
+# bafkreifh2ckorhhnx6775bzmvztu4ojh2mipniku2347gts4odav6nzdeq). Mortgage and HOA out of scope.
+county: Bexar
+state: TX
+slug: bexar
+fips: "48029"
+snapshot_time: "2026-11-26T09:30:00Z"
+verified_at: "2026-11-26"
+probe_egress:
+  initial: "TR residential (AS9121 Turk Telekom) — www.bexar.org and data.sanantonio.gov Cloudflare 1009 (country ban), maps.bexar.org timeout, bexar.trueautomation.com Azure WAF 403"
+  current: "US hosting VPN, Houston TX (AS212238 Datacamp Limited), operator-approved alternate egress 2026-11-26"
+  current_notes: "data.sanantonio.gov, www.sanantonio.gov, maps.bexar.org, bexar.trueautomation.com, www.bexar.org, hgo.harrisgovern.com, bexar.acttax.com, aca-prod.accela.com answer curl; bexar.tx.publicsearch.us still Cloudflare managed challenge to curl; www.bexar.org switched to a managed challenge after repeated requests; CivicPlus hosts 208.90.188-191.x and 192.196.0.177 (Castle Hills, Fair Oaks Ranch, Lytle, Selma, Universal City city sites) time out on 443 and 80"
+required_history_boundary: "Tax and values 2021-2026 from BCAD (portal holds 2021-2027); levy 2003-2026 from the Tax Office; deeds as far back as BCAD/Clerk index; permits per jurisdiction as far back as each portal holds."
+
+already_published:
+  county:
+    published_at: "2026-11-23"
+    source: https://maps.bexar.org/arcgis/rest/services/Parcels/MapServer/0/query
+    property_rows: 729119
+    distinct_parcel_identifiers: 723666
+    distinct_positive_bcad_ids: 723651
+    nonpositive_id_rows: 5466     # 15 placeholder IDs (<=0) carried on 5,466 GIS features
+    duplicate_extra_rows: 5453    # multi-feature geometries for 16 IDs
+    join_key: parcel_identifier = BCAD Property ID (e.g. "1000001")
+    sales_history: {rows: 716069, ownership_transfer_date_filled: 0, purchase_price_amount_filled: 0, sale_type_filled: 0}
+    tax: {rows: 713615, years: [2026], property_taxable_value_amount_filled: 0, yearly_tax_amount_filled: 0}
+  property_improvement:
+    published_at: "2026-11-24"
+    source: https://data.sanantonio.gov
+    permits: 451849
+    properties: 190796
+    issued_range: ["2020-11-30", "2026-11-13"]
+    jurisdictions: [san-antonio]
+
+parcel:
+  canonical_source: BCAD 2026 Certified Totals (Grand Totals, entity 06 Bexar Co Rd & Flood, countywide)
+  canonical_source_url: https://bcad.org/wp-content/uploads/2026/07/2026-Certified-Totals-Report.pdf
+  roll_year: 2026
+  roll_status: certified (2026-07-18), ARB approved 751,385 + under ARB review 46,243
+  grand_total_accounts: 797628
+  personal_property_accounts: 44232
+  mineral_accounts: 1139
+  assessed_parcel_count: 752257     # 797,628 - 44,232 personal - 1,139 mineral (Real + Mobile Home)
+  gis_feature_count: 723651         # distinct positive BCAD IDs in the published GIS-derived group
+  gis_raw_feature_count: 729119
+  discrepancy_threshold_pct: 2.0
+  discrepancy_pct: 3.80
+  discrepancy_explanation: "Published group came from the GIS parcel layer only. BCAD carries ~28.6k more real/mobile-home accounts than distinct GIS IDs: separately assessed units without their own polygon (condo units, mobile homes on leased land, undivided-interest child accounts, improvement-only accounts) plus accounts created after the GIS snapshot. 5,466 GIS rows carry non-positive placeholder IDs and are not BCAD accounts. Exact composition must be confirmed from a BCAD account list (PIA export or HGO enumeration) before seeding the gap."
+  separately_assessed_without_geometry: acknowledged
+  seed_decision: "APPROVED 2026-11-26 (see approved_exceptions gate parcel). Do not reseed from GIS. Seed the gap from a BCAD account list; join geometry where a GIS feature exists, never fabricate it."
+  account_list_source:
+    method: "GET /bexar/api/property/property-search/advanced-search-zip?taxYear=2026&neighborhoodCode=<code> (exact filter); codes from /property-search/neighborhood-types"
+    partitions: 3880
+    max_rows_per_partition: 8821     # server export cap 15,000; 0 partitions over cap
+    summed_rows: 1341311             # ~= R (1,312,337) + MH (29,546) rows; rows repeat 1-2x per account
+    dedupe_key: Property ID
+    distinct_estimate: "~0.7M R+MH from 8 sampled partitions (51-96% distinct); exact count only after export — reconcile against 752,257 before seeding"
+    columns: [Property ID, Geographic ID, Property Type, Property Address, Legal Description, Owner Name, Owner ID, DBA Name, Market Value]
+    response: "JSON string = base64 ZIP containing results.xlsx"
+    estimated_time: "~3,880 calls, ~15-20 min at 16 workers (counts measured in 222 s)"
+    also: "taxYear=2027 lists accounts created after the 2026 roll"
+    do_not_use: "search-count/search-zip?searchText= — fuzzy free text, capped at 15,000 rows"
+    source: "second Oracle session speed probe 2026-11-26, /tmp/bexar-probe/speed/REPORT.md"
+  identifier_proven: true
+  identifier_name: BCAD Property ID (prop_id); Geographic ID (geo_id, display 04024-001-0020)
+  identifier_format: "prop_id integer as text; geo_id NNNNN-NNN-NNNN; Tax Office account (CAN) = geo_id without dashes, 12 digits"
+  join_rule: "Key on BCAD prop_id text. Tax Office CAN = geo_id with dashes removed (proven on 040240010020 <-> prop 171023 and 183820020010 <-> prop 699777)."
+
+appraisal:
+  custodian: Bexar Appraisal District (BCAD)
+  portal: https://hgo.harrisgovern.com/bexar/property/search
+  vendor: Harris Govern HGO Public Portal (PACS), Blazor WASM
+  detail_url: https://hgo.harrisgovern.com/bexar/property/{year}-{prop_id}
+  egress_class: plain fetch OK from TR egress; no challenge on API calls (page loads reCAPTCHA v3 script, not enforced on the read APIs measured)
+  mode: plain-http-json-api
+  endpoints:
+    - GET /bexar/api/property/property-details/property-detail-data?PropertyId={id}&Year={yyyy}  # owner, exemptions, values, RollHistory 2021-, per-entity taxable_val/tax_rate, improvements, land
+    - GET /bexar/api/property/property-details/property-deed-history?propertyId={id}             # deed_dt, deed_type_cd, grantor, grantee, deed_book_id/page, deed_num
+    - GET /bexar/api/property/property-details/property-taxing-jurisdiction-and-rate?PropertyId={id}&Year={yyyy}
+    - GET /bexar/api/property/property-search/tax-years                                           # 2021-2027
+  years_available: [2021, 2022, 2023, 2024, 2025, 2026, 2027]
+  readiness_condition: "detail JSON PropertyId == requested and Values.Year == requested and RollHistory non-empty; deed JSON is a list"
+  browser_note: "UI needs stylesheets loaded (Blazor errors when the approved profile aborts CSS); API needs no browser."
+  throughput:
+    unit: "property (2 calls: detail-data + deed-history)"
+    ladder:
+      - {step: 1, workers: 1, n: 1, complete: 1, wall_s: 1.7}
+      - {step: 2, workers: 1, n: 20, complete: 20, retries: 0, wall_s: 36.0, s_per_record: 1.80, per_hour: 1999, call_p50_s: 0.85, call_p95_s: 1.45}
+      - {step: 3, workers: 4, n: 20, complete: 20, retries: 0, wall_s: 9.9, s_per_record: 0.50, per_hour: 7263}
+      - {step: 3b, workers: 8, n: 20, complete: 20, retries: 0, wall_s: 5.8, s_per_record: 0.29, per_hour: 12477, call_p95_s: 1.26}
+      - {step: 4, status: not-run, reason: "stage 1 scope; sustained run of a few thousand is the first stage-2 action"}
+    ladder_us_egress:
+      - {step: 2, workers: 1, n: 20, complete: 20, retries: 0, wall_s: 38.4, per_hour: 1876, call_p95_s: 1.26}
+      - {step: 3, workers: 4, n: 20, complete: 20, retries: 0, wall_s: 10.4, per_hour: 6914}
+      - {step: 3b, workers: 8, n: 20, complete: 20, retries: 0, wall_s: 6.2, per_hour: 11700, call_p95_s: 1.66}
+    egress_difference: "none material (within ~6%)"
+    ladder_step4_second_session:
+      - {workers: 16, n: 80, per_hour: 25750, detail_p95_s: 1.25}
+      - {workers: 32, n: 80, per_hour: 47266, detail_p95_s: 1.45}
+      - {workers: 48, n: 160, per_hour: 60552, detail_p95_s: 2.17}
+      - {workers: 64, n: 160, per_hour: 75417, detail_p50_s: 1.13, note: "first latency rise; stopped"}
+      - {step: 5-sustained, workers: 32, n: 2600, complete: 2476, http_429: 0, challenges: 0, load_errors: 0, per_hour: 53270, call_p95_s: 1.71}
+    content_cases:
+      - "2027-only accounts (104/2,600, created 2026-05..09): Year=2026 -> HTTP 500, Year=2027 -> 200; fall back to 2027, do not retry"
+      - "retired IDs (20/2,600 in GIS sample; ~204 in GIS): HTTP 204 for both years; do not retry; mark retired"
+    safe_concurrency: 32 (single egress, sustained 2,600 properties)
+    full_run_estimate: "752,257 properties x 2 calls (2026 detail + deeds): ~14.1 h at 32 workers. Per-year per-entity rows 2021-2025 via property-taxing-jurisdiction-and-rate (4 KB, ~0.73 s): +5 calls/property, ~35 h more at 32 workers (sizing only; not measured sustained)."
+  bulk_alternative:
+    records_request:
+      recipient_office: Bexar Appraisal District, Public Information Officer
+      request_portal_url: https://bcad.org/wp-content/uploads/2026/04/BCAD-Public-Information-Act-Request.pdf
+      system_scope: "PACS appraisal export (property, owner, entity, exemption, land, improvement, deed/sales-chain tables) for tax years 2021-2026, certified and latest supplement"
+      route: records-first
+    note: "May carry a cost estimate under Gov't Code ch. 552 — operator decision; not requested by the agent."
+
+tax_derivation:
+  primary_source: BCAD HGO (years 2021-2026)
+  formula: "yearly tax = sum over entities of round(taxable_val x tax_rate / 100, 2), capped at freeze_ceiling where use_freeze (TaxingJurisdictions.Details). Do not use EstimatedTax (ignores freezes; 10-12/20 match)."
+  per_year_endpoint: GET /bexar/api/property/property-details/property-taxing-jurisdiction-and-rate?PropertyId={id}&Year={yyyy}
+  validation_vs_tax_office: "24 accounts (HS, OV65, DP, DV, EX-XV, F1, B1, multi-unit, E1 ag, C1): exact to the cent 17/20 (2021) ... 17/24 (2026); after adjustments 2025 21/21 within $0.02 except the freeze case"
+  known_differences:
+    - "FED STMWTR FEE (non-ad-valorem, e.g. $13.14, $22.22) added by the Tax Office, not carried by BCAD"
+    - "ISDs the Bexar Tax Office does not collect (Medina Valley ISD, Schertz-Cibolo ISD): BCAD includes them"
+    - "OV65 freeze: BCAD freeze_ceiling is base-year; Tax Office uses an adjusted ceiling (BCAD $2.33-$8.73 low)"
+  tax_office_role: "Levy before 2021, non-ad-valorem fees, payment status/amount due; spot-check of the derived figures"
+  source: "second Oracle session speed probe 2026-11-26, /tmp/bexar-probe/speed/tax/compare.json"
+
+tax:
+  custodian: Bexar County Tax Assessor-Collector
+  portal: https://bexar.acttax.com/act_webdev/bexar/index.jsp
+  vendor: ACT (Appraisal & Collection Technologies) webdev
+  detail_url: https://bexar.acttax.com/act_webdev/bexar/showdetail2.jsp?can={CAN}
+  levy_url: https://bexar.acttax.com/act_webdev/bexar/reports/jurisdictiondetail.jsp?can={CAN}&ownerno=0
+  payments_url: https://bexar.acttax.com/act_webdev/bexar/reports/paymentinfo.jsp?can={CAN}&ownerno=0
+  egress_class: plain fetch OK from TR egress (www.bexar.org itself is Cloudflare 1009 geo-blocked, the ACT host is not)
+  mode: plain-http-html
+  fields: "per year: market value, exemptions, tax levy, paid, remaining, due; ~2003-2026 per account"
+  readiness_condition: "page contains 'Account No.' with the requested CAN, a 2026 row, and the 'Tax Levy' header"
+  throughput:
+    unit: account (1 page, ~80 KB)
+    ladder:
+      - {step: 1, workers: 1, n: 1, complete: 1, wall_s: 36.8, note: "cold first request"}
+      - {step: 2, workers: 1, n: 20, complete: 20, retries: 0, wall_s: 65.1, per_hour: 1105, p50_s: 1.36, p95_s: 2.6}
+      - {step: 3, workers: 4, n: 20, complete: 20, retries: 0, wall_s: 8.2, per_hour: 8763, p50_s: 1.44, p95_s: 2.05}
+      - {step: 3b, workers: 8, n: 20, complete: 20, wall_s: 39.6, p95_s: 36.3, note: "~36 s stall; back off to 4"}
+      - {step: 4, status: not-run}
+    ladder_us_egress:
+      - {step: 2, workers: 1, n: 20, complete: 20, retries: 0, wall_s: 31.4, per_hour: 2291, p95_s: 1.85}
+      - {step: 3, workers: 4, n: 20, complete: 20, retries: 0, wall_s: 7.9, per_hour: 9080, p95_s: 1.75}
+    egress_difference: "US egress removed the ~36 s cold stalls seen from TR; steady 1.5 s/page"
+    ladder_second_session:
+      - {workers: 4, per_hour: 8449, p95_s: 2.33}
+      - {workers: 8, per_hour: 14457, p95_s: 3.52, note: "p95 rising; keep 4"}
+    safe_concurrency: 4
+    full_run_estimate: "~752k accounts at ~9k/h = ~83 h single egress at 4 workers; needed only for pre-2021 levy, fees and payment status (BCAD covers 2021-2026 yearly tax)"
+  bulk_alternative:
+    records_request:
+      recipient_office: Bexar County Tax Assessor-Collector (Open Records)
+      request_portal_url: https://www.bexar.org/1515/Tax-Assessor-Collector
+      system_scope: "Certified tax roll / levy file by account and jurisdiction, tax years 2003-2026"
+      route: records-first
+
+deeds:
+  custodian: Bexar County Clerk (Official Public Records, department RP "Land Records")
+  portal: https://bexar.tx.publicsearch.us
+  vendor: GovOS/Kofile PublicSearch
+  egress_class: "curl 403 Cloudflare managed challenge (TR and US egress); approved browser profile clears it non-interactively on both"
+  session_rule: "1 results page per fresh browser context (2nd navigation re-challenged and never cleared)"
+  anonymous: true   # no login, no terms prompt accepted; vendor ToS not reviewed
+  interface: "navigate /results?department=RP&docTypes=DEED&limit=250&offset=N&recordedDateRange=YYYYMMDD,YYYYMMDD&searchType=advancedSearch; data arrives on wss://bexar.tx.publicsearch.us/ws (@kofile/FETCH_DOCUMENTS_FULFILLED)"
+  page_size: 250
+  result_window: "~10,000 rows per query; slice by day (recent) or week/month (pre-2000)"
+  fields: [doc_number, recorded_datetime, instrument_date, doc_type (DEED umbrella), grantors, grantees, legal (subdivision/lot/block/NCB), property_address (partial), volume_page, consideration, ocr_snippet_199]
+  parcel_key: none   # join to BCAD by BCAD deed book/page <-> Clerk volume/page, NCB/lot/block, address; unmatched stays unlinked
+  consideration_caveat: "printed consideration matched the companion deed-of-trust loan amount in 3/3 checks; not a sale price"
+  history: "index from 1800; 1/1/1900 placeholder dates and non-unique pre-2000 doc numbers"
+  estimated_records: {deeds_total: 3640000, deeds_2000_2026: 1538658}
+  readiness_condition: "FETCH_DOCUMENTS_FULFILLED message received with rows whose recordedDate falls inside the requested range; row count equals reported count for the slice (<=250)"
+  throughput:
+    ladder:
+      - {step: 1, workers: 1, n: 1, complete: 1, wall_s: 4.3, rows: 242}
+      - {step: 2, workers: 1, n: 20, complete: 20, reuse_context: true, note: "1/20 — re-challenged from page 2"}
+      - {step: 2b, workers: 1, n: 20, complete: 20, fresh_context_each: true, wall_s: 94.5, per_hour_pages: 760}
+      - {step: 3, workers: 4, n: 20, complete: 20, retries: 0, wall_s: 28, per_hour_pages: 2570}
+      - {step: 4, status: not-run}
+    ladder_us_egress:
+      - {step: 2b, workers: 1, n: 20, complete: 20, fresh_context_each: true, wall_s: 100.7, per_hour_pages: 715}
+      - {step: 3, workers: 4, n: 20, complete: 20, retries: 0, wall_s: 31, per_hour_pages: 2320}
+    egress_difference: "none material; curl still challenged, approved profile still clears"
+    safe_concurrency: 4 (provisional)
+    full_run_estimate: "2000-2026 ~7,000 pages ~3 h; all history ~15,000 pages ~6-8 h at 4 workers"
+  bulk_product: "none found (unverified); third-party resellers not official"
+  records_request:
+    recipient_office: Bexar County Clerk, Recording Division (Open Records)
+    request_portal_url: https://www.bexar.org/2950/Real-PropertyLand-Records
+    system_scope: "Bulk real-property index (instrument no., recorded date, doc type, grantor, grantee, legal, volume/page) 1800-present"
+    route: records-first
+
+sales_disclosure_law:
+  price_public: false
+  citations:
+    - "Tex. Tax Code §22.27 — information supplied to an appraisal office under a promise of confidentiality (incl. sale prices) is confidential"
+    - "Tex. Gov't Code §552.149 — sales data from private entities to appraisal districts excepted from disclosure"
+    - "HB 291 (89R, 2025) mandatory sale-price reporting died in committee; no enacted change found"
+  public_fields: "Tex. Prop. Code §11.008 and Local Gov't Code ch. 191: recorded instruments (grantor, grantee, instrument no., recorded date, legal) are public records"
+
+permits:
+  expected_jurisdiction_count: 30
+  jurisdiction_source: "Census 2020 national place-by-county file: 28 incorporated places with territory in Bexar County (48029), plus unincorporated Bexar County, plus JBSA (federal, excluded)"
+  jurisdiction_source_url: https://www2.census.gov/geo/docs/reference/codes2020/national_place_by_county2020.txt
+  assumes_unified_countywide_history: false
+  already_published_boundary: "San Antonio, data.sanantonio.gov, issued 2020-11-30..2026-11-13 (451,849)"
+  supported_jurisdiction_count: 5
+  blocked_jurisdiction_count: 13
+  custodian_only_jurisdiction_count: 11
+  excluded_jurisdiction_count: 1
+  implemented_adapter_families: []
+  required_adapter_families: [legacy-blazor-export, accela, arcgis-feature-service, smartgov, cloudpermit, pdf-report]
+  jurisdictions:
+    - jurisdiction: City of San Antonio
+      key: san-antonio
+      status: supported
+      source_role: primary
+      issuer_portal_minable: true
+      issuer_portal_minable_evidence: "2026-11-27: issuer portals minable anonymously from US egress: Legacy Permit Data Portal (Hansen, 1998-01..2021-12, exported) and BuildSA Accela COSA (aca-prod.accela.com/COSA; current system from 2020-11 plus converted Hansen subset back to 1980; Download results CSV per month window, 1 worker; 4 workers got HTTP 429). Published 451,849 come from data.sanantonio.gov CKAN Building Permits, the City DSD's own BuildSA extract (issued building/trade/garage-sale permits only, no fee/contractor/license)."
+      vendor: City Legacy Permit Data Portal (Hansen data, Blazor Server) + Accela Citizen Access COSA + CKAN open data
+      portal_kind: historical-search
+      portal: https://legacypermitdataportal.sanantonio.gov/
+      historical_records: true
+      adapter: legacy-blazor-export (issued-date window search -> Export XLSX, daily/monthly windows)
+      implementation_status: probe-only-export-and-detail-proven
+      egress_class: "US hosting egress OK, no challenge"
+      published_portion: "2020-11-30..2026-11-13 from data.sanantonio.gov (do not re-mine)"
+      gap_scope: "issued 1998-01-01..2020-11-29"
+      earliest_record: "1998"
+      estimated_records: 1871715
+      search: "A/P#, type, name, address parts, parcel, added/processed/issued/finalized/COO date ranges, res/com, new/existing, contractor name"
+      fields: "A/P#, name, type, address, parcel (Hansen key, not BCAD — unverified), processed/issued/finaled/COO dates, res/com, new/existing, primary applicant; detail adds contractor, valuation (calculated/declared/actual), sq ft, work description, inspections"
+      result_cap: "no grid cap; year exports never finish; month export (5,945 rows) in 16.6 s"
+      throughput: "export by day: 1 worker 20 days 5,273 rows 316 s (~60k rows/h); 4 workers 78.7 s (~241k rows/h); detail pages 4 workers 664/h"
+      full_run_estimate: "1.87M index rows ~8 h at 4 workers (daily windows) or ~275 monthly windows < 1 h; detail pages for contractor/valuation ~2,800 h at 664/h — sample or request instead"
+      supplemental_sources:
+        - key: cosa-accela
+          portal: https://aca-prod.accela.com/COSA
+          mode: "converted Hansen subset (COs, tree, sign, garage sale) ~45k pre-2020-11-30; Export CSV by date; Cloudflare 1015 per-IP rate limit on aca-prod.accela.com"
+          throughput: "export 2019 (5,174 rows) 32 s; detail pages 1 worker 14/20 with 19 retries (rate-limited)"
+        - key: cosa-ckan-garage-sales
+          portal: https://data.sanantonio.gov/dataset/building-permits
+          mode: "874 garage-sale rows issued 2020-07-20..2020-11-29 not in the published set"
+      records_request:
+        recipient_office: City of San Antonio Development Services Department (Open Records)
+        request_portal_url: https://www.sa.gov/Directory/Departments/CE/Open-Records-Request
+        system_scope: "Hansen permit export with contractor, license and valuation, 1998-2020-11-29"
+        route: api-first
+      notes: "Legacy portal holds 8,799 rows issued 2020-11-30..2021-12-31 that may duplicate BuildSA records; dedupe on permit number."
+    - jurisdiction: Unincorporated Bexar County
+      key: unincorporated-bexar
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "OpenGov allowPublicRecordSearch=false and records API 403; MGO JID 215 login wall. Only the County's own SWQ ArcGIS layer (storm-water permits, 3,231) is anonymous."
+      vendor: OpenGov Permitting & Licensing (primary) + MGO Connect JID 215 (Fire Marshal operational permits) + County ArcGIS SWQ layer
+      portal_kind: application-intake
+      portal: https://countyofbexartx.portal.opengov.com/
+      historical_records: false
+      adapter: none for OpenGov (allowPublicRecordSearch=false; records API 403)
+      implementation_status: records-request-required
+      egress_class: "US hosting egress OK; MGO login wall; www.bexar.org managed challenge did not clear"
+      earliest_record: unverified (OpenGov go-live ~2024)
+      estimated_records: unverified
+      supplemental_sources:
+        - key: bexar-swq-permits
+          adapter: arcgis-feature-service
+          portal: https://maps.bexar.org/arcgis/rest/services/PW/SWQ_Permits/MapServer/0
+          mode: "supported partial — storm-water quality permits only, 3,231 records, issued 2012-04-18 onward, point geometry, no site address/BCAD id/contractor"
+          throughput: "1 worker 20/20 18.1 s; 4 workers 20/20 5.15 s; bulk 3,231 in 6.3 s"
+      records_request:
+        recipient_office: Bexar County Public Works – Development Services and Bexar County Fire Marshal's Office
+        request_portal_url: https://www.bexar.org/3500/Public-Records-Requests
+        system_scope: "OpenGov records (Fire Marshal building-permit verification, floodplain, storm water, ROW, subdivision plat, construction testing) and MGO JID 215 fire permits, all years, CSV with address, BCAD id, dates, applicant/contractor, valuation"
+        route: records-first
+      notes: "County issues no general residential building permits (bexar.org/1462); Fire Marshal decides non-single-family permits. Request URL taken from the sitemap; page content unread (managed challenge)."
+    - jurisdiction: Joint Base San Antonio (federal)
+      key: jbsa
+      status: excluded
+      vendor: none (federal installation)
+      portal_kind: none
+      portal: none
+      historical_records: false
+      adapter: none
+      implementation_status: excluded
+      notes: "Federal land; no local permit authority."
+    - jurisdiction: Alamo Heights
+      key: alamo-heights
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 415 isLoginRequired=true; no accounts allowed."
+      vendor: MGO Connect JID 415
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=415
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      egress_class: login wall (isLoginRequired=true)
+      records_request:
+        recipient_office: City of Alamo Heights City Secretary (Public Information Officer)
+        request_portal_url: https://www.alamoheightstx.gov/government/public-information-request/
+        system_scope: "MGO Connect permit export JID 415, all years"
+        route: records-first
+    - jurisdiction: Balcones Heights
+      key: balcones-heights
+      status: supported
+      source_role: primary
+      issuer_portal_minable: true
+      issuer_portal_minable_evidence: "Cloudpermit public-records search anonymous: 37 permits (2026-05..2026-11, all in hand) plus 70 code-enforcement cases (captured 2026-11-27, not permits). iWorQ-era permits before 2026-05 are not online."
+      vendor: Cloudpermit (replaced iWorQ)
+      portal_kind: historical-search
+      portal: https://us.cloudpermit.com/bhtx/public-records
+      historical_records: true
+      adapter: cloudpermit (POST /api/command/public-records/search-applications, transit+json, domain-group-id US-TX05384)
+      implementation_status: probe-only
+      egress_class: "US hosting egress OK, no challenge, no session needed"
+      earliest_record: "2026-05-01"
+      estimated_records: 37
+      fields: "record no, type, category, work type, address, CAD property id, point, created/submitted, status; no contractor/valuation"
+      throughput: "1 worker 20/20 18.0 s; 4 workers 20/20 4.6 s (~15.5k/h)"
+      records_request:
+        recipient_office: City of Balcones Heights City Secretary
+        request_portal_url: https://balconesheightstx.justfoia.com/publicportal/home/newrequest
+        system_scope: "iWorQ-era permits before 2026-05 and non-public Cloudpermit records (551 permits in 2025 per council report), with contractor and valuation"
+        route: records-first
+    - jurisdiction: Castle Hills
+      key: castle-hills
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "2026-11-27: Houston hosting exit: TCP never opens on 443/80 (timeout row, egress-specific); Dallas Mullvad exit loads in ~2 s. Site holds paper/PDF application forms only (permits@castlehills-tx.gov); no public permit list."
+      vendor: unverified (paper application by email/fax/in person per search snippets)
+      portal_kind: none
+      portal: https://cityofcastlehills.com/2316/A-Permit
+      historical_records: false
+      adapter: none
+      implementation_status: site-unreachable
+      egress_class: "CivicPlus host times out on 443 and 80 from US hosting egress (firewall/drop) — retry via non-hosting egress"
+      records_request:
+        recipient_office: City of Castle Hills City Secretary / Permit Office
+        request_email: permits@castlehills-tx.gov
+        system_scope: "All building and trade permits, all years"
+        route: records-first
+      notes: "Request email from search snippet, unverified."
+    - jurisdiction: China Grove
+      key: china-grove
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "Paper/PDF form + email; no online permit records."
+      vendor: paper/PDF form + email
+      portal_kind: none
+      portal: https://www.cityofchinagrovetx.gov/permits-inspections
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: Town of China Grove City Secretary / Permitting & Code Compliance Officer
+        request_email: cortiz@chinagrovetx.org
+        system_scope: "Residential, commercial, trade permits and COs, all years"
+        route: records-first
+    - jurisdiction: Cibolo
+      key: cibolo
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 420 login wall."
+      vendor: MGO Connect JID 420
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=420
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Cibolo City Secretary
+        request_portal_url: https://cibolotx.justfoia.com/publicportal/home/newrequest
+        system_scope: "MGO permits JID 420 for Bexar County parcels, all years"
+        route: records-first
+      notes: "Mostly in Guadalupe County."
+    - jurisdiction: Converse
+      key: converse
+      status: supported
+      source_role: primary
+      issuer_portal_minable: true
+      issuer_portal_minable_evidence: "SmartGov public advanced search anonymous; unfiltered search = 3,762 records, all in hand (3,752 + 10 missed page-2 records captured 2026-11-27 into permits-issuers/converse). Records created 2021-08..2026-11, 99% from 2025-01. Licensing module (949 licences) is not parcel permits."
+      vendor: Granicus SmartGov
+      portal_kind: historical-search
+      portal: https://ci-converse-tx.smartgovcommunity.com/ApplicationPublic/ApplicationSearchAdvanced
+      historical_records: true
+      adapter: smartgov (HTML advanced search + PermitLandingPagePublic detail; session cookie)
+      implementation_status: probe-only
+      egress_class: "US hosting egress OK, no challenge"
+      earliest_record: "2025-09 (SmartGov go-live, unverified)"
+      estimated_records: 3762
+      fields: "record no, reference, type, status, address, parcel (BCAD geo id), created/submitted/approved/issued/closed/expires; no contractor/valuation"
+      throughput: "1 worker 20/20 37.7 s; 4 workers 20/20 13.5 s (~5.3k/h)"
+      records_request:
+        recipient_office: City of Converse City Secretary
+        request_portal_url: https://www.conversetx.gov/city_services/public_information_act_requests.php
+        system_scope: "Permits before SmartGov (pre-2025-09), with contractor and valuation"
+        route: records-first
+    - jurisdiction: Elmendorf
+      key: elmendorf
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "Public Works paper permits; no online permit database."
+      vendor: none (Public Works handles building permits; no online permit database)
+      portal_kind: none
+      portal: none
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: City of Elmendorf City Secretary's Office
+        request_portal_url: https://www.elmendorf-tx.com/DocumentCenter/View/169/Public-Information-Request
+        request_email: admin@elmendorf-tx.com
+        request_fax: 210-635-8221
+        request_mail: "City of Elmendorf, PO Box 247, Elmendorf, TX 78112"
+        public_information_coordinator: "Roxanne De Leon, rdeleon@elmendorf-tx.com (Texas AG Public Information Coordinator database)"
+        system_scope: "Public Works building permit records for parcels in Bexar County, all years"
+        route: records-first
+        evidence_url: https://www.elmendorf-tx.com/DocumentCenter/View/169/Public-Information-Request
+        verified_by: "operator (Utku), city's official website, 2026-11-26"
+      notes: "Official domain is elmendorf-tx.com (elmendorftx.gov fails). City also lies partly in Wilson County."
+    - jurisdiction: Fair Oaks Ranch
+      key: fair-oaks-ranch
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "2026-11-27: times out from Houston exit, loads via Dallas exit. Applications by email (bcodes@fairoaksranchtx.org); Building Dept folder holds 5 forms; no public permit list."
+      vendor: paper/PDF form (unverified)
+      portal_kind: none
+      portal: https://fairoaksranchtx.org/77/Building-Codes
+      historical_records: false
+      adapter: none
+      implementation_status: site-unreachable
+      egress_class: "CivicPlus host times out from US hosting egress"
+      records_request:
+        recipient_office: City of Fair Oaks Ranch City Secretary / Building Department
+        request_email: bcodes@fairoaksranchtx.org
+        system_scope: "Permits on Bexar County parcels, all years"
+        route: records-first
+    - jurisdiction: Grey Forest
+      key: grey-forest
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "Paper/PDF form + email; no online permit records."
+      vendor: paper/PDF form + email
+      portal_kind: none
+      portal: https://www.greyforest-tx.gov/department___services/building_permits.php
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: City of Grey Forest City Secretary
+        request_email: citysecretary@greyforest-tx.gov
+        system_scope: "Building permits and plan reviews, all years"
+        route: records-first
+    - jurisdiction: Helotes
+      key: helotes
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 159 login wall."
+      vendor: MGO Connect JID 159
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=159
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Helotes City Secretary / Public Information Officer
+        request_portal_url: https://helotes-tx.gov/government/public-info-requests/
+        system_scope: "MGO permits JID 159 plus pre-MGO paper permits"
+        route: records-first
+    - jurisdiction: Hill Country Village
+      key: hill-country-village
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 421 login wall."
+      vendor: MGO Connect JID 421 (MGO also contracted for plan review)
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=421
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Hill Country Village City Secretary
+        request_portal_url: https://hcv.org/submit-an-open-records-request/
+        system_scope: "MGO permits JID 421, all years"
+        route: records-first
+    - jurisdiction: Hollywood Park
+      key: hollywood-park
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "Paper, in person only."
+      vendor: paper, in person only
+      portal_kind: none
+      portal: https://hollywoodpark-tx.gov/building-permits/
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: Town of Hollywood Park City Secretary
+        request_email: jhugghins@hollywoodpark-tx.gov
+        system_scope: "Building, trade, septic, tree permits, all years"
+        route: records-first
+    - jurisdiction: Kirby
+      key: kirby
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "WordPress intake forms only."
+      vendor: WordPress web forms (intake only)
+      portal_kind: application-intake
+      portal: https://www.kirbytx.org/development/
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: City of Kirby City Secretary / Building Official
+        request_portal_url: https://cityofkirbytx.justfoia.com/publicportal
+        system_scope: "Building, trade, ROW permits and COs with contractor and valuation, all years"
+        route: records-first
+    - jurisdiction: Leon Valley
+      key: leon-valley
+      status: supported
+      source_role: primary
+      issuer_portal_minable: true
+      issuer_portal_minable_evidence: "City publishes monthly MGO permit-total PDFs anonymously (59 PDFs, 2021-11..2026-09, all in hand; older year pages 404). A Municode MuniDocs 'Monthly Permit Reports' folder may hold older reports: Cloudflare block from Houston, managed challenge that did not clear in the approved profile via Dallas (stopped). MGO JID 216 needs login."
+      vendor: MGO Connect JID 216 (city publishes monthly MGO "Permit Totals" PDFs)
+      portal_kind: historical-search
+      portal: https://www.leonvalleytexas.gov/planning/page/permits-issued
+      historical_records: true
+      adapter: pdf-report (two layouts; re-pair split columns; address-only match)
+      implementation_status: probe-only
+      egress_class: "US hosting egress OK, plain HTTP"
+      earliest_record: "2021-11"
+      estimated_records: "7,000-8,000 (59 monthly PDFs)"
+      fields: "project no, type, status, business/contractor name, address, created date, fees; applicant email/phone (handle as PII); no parcel/valuation"
+      throughput: "1 worker 20/20 PDFs 42.0 s; 4 workers 13.6 s (~5.3k PDF/h)"
+      records_request:
+        recipient_office: City of Leon Valley City Secretary
+        request_portal_url: https://www.leonvalleytexas.gov/secretary/page/open-records-informationinformacion-de-registros-publicos
+        system_scope: "MGO JID 216 records before 2021-11, with parcel and valuation"
+        route: records-first
+    - jurisdiction: Live Oak
+      key: live-oak
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 418 login wall."
+      vendor: MGO Connect JID 418
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=418
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Live Oak City Secretary
+        request_portal_url: https://liveoaktx.justfoia.com/publicportal/home/newrequest
+        system_scope: "MGO permits JID 418, all years"
+        route: records-first
+    - jurisdiction: Lytle
+      key: lytle
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "2026-11-27: vendor identified as CivicPlus Community Development 4.0 (civicgov4.com/tx_lytle/portal): HTTP 401 login/register wall (no accounts). DocumentCenter holds forms and fee schedules only. Bexar share ~26 parcels."
+      vendor: online permit system requiring registration (vendor unverified)
+      portal_kind: vendor-saas-login
+      portal: https://www.lytletx.org/505/Building-Permits-Inspections
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      egress_class: "CivicPlus host timed out from US hosting egress during discovery; route supplied by operator"
+      records_request:
+        recipient_office: City of Lytle City Secretary (records management officer Paola Rios)
+        request_portal_url: https://www.lytletx.org/DocumentCenter/View/208/Request-for-Records
+        request_email: paola.rios@lytletx.org
+        request_phone: 830-347-4164
+        request_mail: "City of Lytle, 14916 Main Street / PO Box 743, Lytle, TX 78052"
+        permit_contact: "Permit technician Ashlynn Hernandez, 830-347-4169"
+        system_scope: "Building permits and inspections for parcels in Bexar County only (city spans Bexar, Atascosa, Medina), all years, including the online permit system"
+        route: records-first
+        evidence_url: https://www.lytletx.org/DocumentCenter/View/208/Request-for-Records
+        verified_by: "operator (Utku), city's official website, 2026-11-26"
+      notes: "Do not register on the permit system (no accounts)."
+    - jurisdiction: Olmos Park
+      key: olmos-park
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 139 login wall."
+      vendor: MGO Connect JID 139 (confirmed by the city's website per operator)
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=139
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      egress_class: "city site Cloudflare challenge (429 Just a moment) did not clear with approved profile; route supplied by operator"
+      records_request:
+        recipient_office: City of Olmos Park City Secretary (Irma Duran De Rodriguez)
+        request_portal_url: https://www.olmospark.org/FormCenter/General-Forms-4/Open-Records-Request-55
+        request_email: citysecretary@olmospark.org
+        request_phone: 210-824-3281 ext. 312
+        request_mail: "120 W. El Prado Dr., Olmos Park, TX 78212 (designated by Resolution 2026-10-21-17)"
+        permit_contact: "Building official, permits@olmospark.org"
+        system_scope: "MGO Connect permit export JID 139 and earlier building department records, all years"
+        route: records-first
+        evidence_url: https://www.olmospark.org/390/Public-Information-Requests
+        verified_by: "operator (Utku), city's official website, 2026-11-26"
+    - jurisdiction: St. Hedwig
+      key: st-hedwig
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "Paper/PDF form; inspections by Bureau Veritas; no online records."
+      vendor: paper/PDF form; inspections delegated to Bureau Veritas
+      portal_kind: none
+      portal: https://sainthedwigcity.com/departments/building_permits.php
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: Town of St. Hedwig City Secretary
+        request_portal_url: https://sainthedwigcity.com/departments/city_secretary.php
+        system_scope: "Permits at the town; inspection records held by Bureau Veritas"
+        route: records-first
+    - jurisdiction: Sandy Oaks
+      key: sandy-oaks
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "HeyGov intake forms only."
+      vendor: HeyGov forms (intake only)
+      portal_kind: application-intake
+      portal: https://cityofsandyoaks.com/permits
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: City of Sandy Oaks City Secretary
+        request_portal_url: https://cityofsandyoaks.com/open-records-request
+        system_scope: "Residential, commercial, pool, manufactured-home permits, all years"
+        route: records-first
+    - jurisdiction: Schertz
+      key: schertz
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "CityView portal offers property search, apply and contractor search only (Permit/Locator redirects home); Laserfiche public repository and city site hold forms only."
+      vendor: CityView (Harris)
+      portal_kind: application-intake
+      portal: https://development.schertz.com/Portal/
+      historical_records: false
+      adapter: none (property review shows no permit records on 7/7 sampled properties)
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: City of Schertz City Secretary
+        request_portal_url: https://schertz.justfoia.com/publicportal/home/newrequest
+        system_scope: "CityView permits for Bexar County parcels"
+        route: records-first
+    - jurisdiction: Selma
+      key: selma
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "2026-11-27: times out from Houston exit, loads via Dallas exit. No online permit system or reports; DocumentCenter forms only."
+      vendor: none published (permits office staff; no online permit database named)
+      portal_kind: none
+      portal: https://ci.selma.tx.us
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      egress_class: "CivicPlus host timed out from US hosting egress during discovery; route supplied by operator"
+      records_request:
+        recipient_office: City of Selma Public Information (City Secretary)
+        request_portal_url: https://www.ci.selma.tx.us/DocumentCenter/View/66
+        request_email: publicinfo@ci.selma.tx.us
+        request_mail: "City of Selma, 9375 Corporate Drive, Selma, TX 78154"
+        permit_contact: "Christine Morin (residential) cmorin@ci.selma.tx.us 210-651-7874; Traci White (commercial) twhite@ci.selma.tx.us"
+        system_scope: "Residential and commercial building permits for parcels in Bexar County only (city spans Bexar, Comal, Guadalupe), all years"
+        route: records-first
+        evidence_url: https://ci.selma.tx.us/168/Make-a-Public-Information-Request
+        verified_by: "operator (Utku), city's official website, 2026-11-26"
+      notes: "Official domain is ci.selma.tx.us. Keep only Bexar parcels."
+    - jurisdiction: Shavano Park
+      key: shavano-park
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 246 login wall."
+      vendor: MGO Connect JID 246; plan review/inspection delegated to BB Inspection Services LLC and Colliers Engineering & Design
+      portal_kind: vendor-saas-login
+      portal: https://mgoconnect.org/cp?JID=246
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Shavano Park City Secretary
+        request_portal_url: https://shavanopark.org/how_do_i/request_public_information.php
+        system_scope: "MGO permits JID 246 plus earlier records"
+        route: records-first
+    - jurisdiction: Somerset
+      key: somerset
+      status: custodian-only
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "Paper/PDF form + email."
+      vendor: paper/PDF form + email
+      portal_kind: none
+      portal: https://www.somersettx.gov/development-permitting-services
+      historical_records: false
+      adapter: none
+      implementation_status: records-request-required
+      records_request:
+        recipient_office: City of Somerset City Secretary
+        request_email: admin.assistant@somersettx.gov
+        system_scope: "Building, trade, fence, sign, manufactured-home permits, all years"
+        route: records-first
+    - jurisdiction: Terrell Hills
+      key: terrell-hills
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 280 login wall."
+      vendor: MGO Connect JID 280
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=280
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Terrell Hills City Secretary
+        request_portal_url: https://www.terrell-hills.com/online-resources/open-records-request
+        system_scope: "MGO permits JID 280 and earlier paper permits"
+        route: records-first
+    - jurisdiction: Universal City
+      key: universal-city
+      status: supported
+      source_role: primary
+      issuer_portal_minable: true
+      issuer_portal_minable_evidence: "SmartGov public advanced search anonymous; 5,865 records, all in hand (5,855 + 10 missed page-2 records captured 2026-11-27). History starts at the 2021-09 go-live."
+      vendor: Granicus SmartGov
+      portal_kind: historical-search
+      portal: https://ci-universalcity-tx.smartgovcommunity.com/ApplicationPublic/ApplicationSearchAdvanced
+      historical_records: true
+      adapter: smartgov
+      implementation_status: probe-only
+      egress_class: "US hosting egress OK, no challenge (city CivicPlus site times out)"
+      earliest_record: "2021-10"
+      estimated_records: 5865
+      fields: "record no, type, status, contractor name, address, parcel (CAD id), lifecycle dates; no valuation"
+      throughput: "1 worker 20/20 36.7 s; 4 workers 20/20 18.0 s (~4.0k/h)"
+      records_request:
+        recipient_office: City of Universal City City Secretary
+        system_scope: "Pre-SmartGov permits"
+        route: records-first
+      notes: "Split Bexar vs Guadalupe parcels. Pre-SmartGov request route unverified (site unreachable)."
+    - jurisdiction: Von Ormy
+      key: von-ormy
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 567 login wall."
+      vendor: MGO Connect JID 567 (per MGO list; unverified)
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=567
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      records_request:
+        recipient_office: City of Von Ormy City Clerk / City Secretary
+        request_email: Cityclerk@vonormytx.gov
+        system_scope: "All building permit applications (paper and MGO JID 567)"
+        route: records-first
+    - jurisdiction: Windcrest
+      key: windcrest
+      status: blocked
+      source_role: primary
+      issuer_portal_minable: false
+      issuer_portal_minable_evidence: "MGO Connect JID 154 login wall."
+      vendor: MGO Connect JID 154; inspections delegated to B&B Inspections since 2011
+      portal_kind: vendor-saas-login
+      portal: https://www.mgoconnect.org/cp?JID=154
+      historical_records: false
+      adapter: none
+      implementation_status: login-wall-no-account
+      egress_class: "city CivicPlus site Cloudflare 429 challenge after first visit"
+      records_request:
+        recipient_office: City of Windcrest City Secretary / Permits Department
+        request_email: permits@windcrest-tx.gov
+        system_scope: "MGO permits JID 154 plus B&B Inspections records since 2011"
+        route: records-first
+  coverage_0203:
+    computed_at: "2026-11-27"
+    parcels_basis: "County GIS Parcels (PropID>0) intersecting LocalJurisdictions city polygons; unincorporated = 729,119 - cities - JBSA (approx.)"
+    peer_median_per_1000_parcels_per_year: 170
+    availability: supported_partial  # minable issuer not fully harvested: BuildSA stopped by HTTP 503; 23 jurisdictions have no anonymous issuer records; 2026-11-27 secondary state sources see gap_sources_2026_11_27
+    rows:
+      - key: san-antonio
+        source_role: primary
+        history_start_in_hand: "1998-01-01 (legacy); 2020-11-30 (published extract)"
+        issuer_earliest_record: "1980 (BuildSA converted subset); 1998 (legacy)"
+        records_in_hand: 2332355
+        parcels: 445476
+        permits_per_1000_parcels: 5236
+        permits_per_1000_parcels_per_year: 181
+        flags: ["history starts after issuer earliest record", "published extract starts 2020-11-30, issuer holds 1980+ (legacy 1998+ in #188; BuildSA pre-2020 queued)"]
+        minable_not_harvested: "BuildSA (issuer current system): captured 2020-11-01..2022-08-21 (Building) / ..2022-06 (Fire, PublicWorks, LandDevelopment), 364,427 index records, 35,500 improvement permits not in the published set; stopped by HTTP 503 at Building 2022-08-22 — remaining 2022-08-22..2026-11 (~84k est.) and the pre-2020-11 converted subset (1980+) not captured"
+      - key: unincorporated-bexar
+        source_role: primary
+        history_start_in_hand: "2012-04-18 (SWQ only)"
+        issuer_earliest_record: "unverified (OpenGov ~2024)"
+        records_in_hand: 3231
+        parcels: 214914
+        permits_per_1000_parcels: 15
+        permits_per_1000_parcels_per_year: 1
+        flags: [">50% below peer median (1 vs 170/yr)", "only storm-water permits; OpenGov not public"]
+        minable_not_harvested: "none minable"
+      - key: converse
+        source_role: primary
+        history_start_in_hand: "2021-08-27 (99% from 2025-01)"
+        issuer_earliest_record: "pre-SmartGov paper (offline)"
+        records_in_hand: 3762
+        parcels: 12194
+        permits_per_1000_parcels: 309
+        permits_per_1000_parcels_per_year: 162
+        flags: ["history starts after issuer earliest record"]
+        minable_not_harvested: "none"
+      - key: universal-city
+        source_role: primary
+        history_start_in_hand: "2021-09-28"
+        issuer_earliest_record: "pre-SmartGov (offline)"
+        records_in_hand: 5865
+        parcels: 6623
+        permits_per_1000_parcels: 886
+        permits_per_1000_parcels_per_year: 170
+        flags: ["history starts after issuer earliest record"]
+        minable_not_harvested: "none"
+      - key: leon-valley
+        source_role: primary
+        history_start_in_hand: "2021-11"
+        issuer_earliest_record: "pre-2021 (Municode folder challenged; offline)"
+        records_in_hand: 6647
+        parcels: 4277
+        permits_per_1000_parcels: 1554
+        permits_per_1000_parcels_per_year: 317
+        flags: ["history starts after issuer earliest record"]
+        minable_not_harvested: "Municode MuniDocs folder (challenge did not clear)"
+      - key: balcones-heights
+        source_role: primary
+        history_start_in_hand: "2026-05-01"
+        issuer_earliest_record: "iWorQ era (offline)"
+        records_in_hand: 37
+        parcels: 461
+        permits_per_1000_parcels: 80
+        permits_per_1000_parcels_per_year: 146
+        flags: ["history starts after issuer earliest record"]
+        minable_not_harvested: "none"
+      - key: alamo-heights
+        source_role: primary
+        records_in_hand: 0
+        parcels: 2642
+        flags: ["no records in hand: MGO 415 login"]
+        minable_not_harvested: "none"
+      - key: cibolo
+        source_role: primary
+        records_in_hand: 0
+        parcels: 2
+        flags: ["no records in hand: MGO 420 login"]
+        minable_not_harvested: "none"
+      - key: helotes
+        source_role: primary
+        records_in_hand: 0
+        parcels: 4658
+        flags: ["no records in hand: MGO 159 login"]
+        minable_not_harvested: "none"
+      - key: hill-country-village
+        source_role: primary
+        records_in_hand: 0
+        parcels: 515
+        flags: ["no records in hand: MGO 421 login"]
+        minable_not_harvested: "none"
+      - key: live-oak
+        source_role: primary
+        records_in_hand: 0
+        parcels: 5514
+        flags: ["no records in hand: MGO 418 login"]
+        minable_not_harvested: "none"
+      - key: olmos-park
+        source_role: primary
+        records_in_hand: 0
+        parcels: 839
+        flags: ["no records in hand: MGO 139 login"]
+        minable_not_harvested: "none"
+      - key: shavano-park
+        source_role: primary
+        records_in_hand: 0
+        parcels: 1770
+        flags: ["no records in hand: MGO 246 login"]
+        minable_not_harvested: "none"
+      - key: terrell-hills
+        source_role: primary
+        records_in_hand: 0
+        parcels: 1984
+        flags: ["no records in hand: MGO 280 login"]
+        minable_not_harvested: "none"
+      - key: von-ormy
+        source_role: primary
+        records_in_hand: 0
+        parcels: 448
+        flags: ["no records in hand: MGO 567 login"]
+        minable_not_harvested: "none"
+      - key: windcrest
+        source_role: primary
+        records_in_hand: 0
+        parcels: 2591
+        flags: ["no records in hand: MGO 154 login"]
+        minable_not_harvested: "none"
+      - key: lytle
+        source_role: primary
+        records_in_hand: 0
+        parcels: 26
+        flags: ["no records in hand: CivicGov 4.0 login"]
+        minable_not_harvested: "none"
+      - key: castle-hills
+        source_role: primary
+        records_in_hand: 0
+        parcels: 1766
+        flags: ["no records in hand: paper; site forms only"]
+        minable_not_harvested: "none"
+      - key: fair-oaks-ranch
+        source_role: primary
+        records_in_hand: 0
+        parcels: 3222
+        flags: ["no records in hand: email; forms only"]
+        minable_not_harvested: "none"
+      - key: selma
+        source_role: primary
+        records_in_hand: 0
+        parcels: 2849
+        flags: ["no records in hand: no online system"]
+        minable_not_harvested: "none"
+      - key: schertz
+        source_role: primary
+        records_in_hand: 0
+        parcels: 4264
+        flags: ["no records in hand: CityView, no permit records public"]
+        minable_not_harvested: "none"
+      - key: china-grove
+        source_role: primary
+        records_in_hand: 0
+        parcels: 648
+        flags: ["no records in hand: paper"]
+        minable_not_harvested: "none"
+      - key: elmendorf
+        source_role: primary
+        records_in_hand: 0
+        parcels: 2128
+        flags: ["no records in hand: paper"]
+        minable_not_harvested: "none"
+      - key: grey-forest
+        source_role: primary
+        records_in_hand: 0
+        parcels: 352
+        flags: ["no records in hand: paper"]
+        minable_not_harvested: "none"
+      - key: hollywood-park
+        source_role: primary
+        records_in_hand: 0
+        parcels: 1436
+        flags: ["no records in hand: paper, in person"]
+        minable_not_harvested: "none"
+      - key: kirby
+        source_role: primary
+        records_in_hand: 0
+        parcels: 2873
+        flags: ["no records in hand: intake forms"]
+        minable_not_harvested: "none"
+      - key: st-hedwig
+        source_role: primary
+        records_in_hand: 0
+        parcels: 1578
+        flags: ["no records in hand: paper"]
+        minable_not_harvested: "none"
+      - key: sandy-oaks
+        source_role: primary
+        records_in_hand: 0
+        parcels: 1999
+        flags: ["no records in hand: HeyGov intake"]
+        minable_not_harvested: "none"
+      - key: somerset
+        source_role: primary
+        records_in_hand: 0
+        parcels: 936
+        flags: ["no records in hand: paper"]
+        minable_not_harvested: "none"
+
+  gap_sources_2026_11_27:
+    searched_at: "2026-11-27"
+    scope: "public, no-login per-permit sources for jurisdictions with issuer_portal_minable: false (unincorporated, 10 MGO cities + Lytle, 12 paper/forms cities); no logins, records requests, FTP, MGO or challenge bypass"
+    capture_root: "~/bexar-data/permits-issuers2/<jurisdiction>/<source>/ (one .receipt.json per file)"
+    match_method: "street number + street name within ZIP against Atlas County situs (729,119); jurisdiction from County MAT_NoCOSA City (blank = unincorporated, absent = San Antonio); new = parcel outside San Antonio with no published permit (pre-#188 set)"
+    attribution_file: "~/bexar-data/permits-issuers2/_research/attribution-final.json"
+    expected_new_properties_union: 925
+    first_permit_rule: "2026-11-27 follow-up: count only parcels in jurisdictions with no permits in hand (unincorporated + 23 gap cities); baseline ~368,000"
+    expected_first_permit_properties_total: 1136  # 892 from the state sources + Fire Marshal, 244 from Olmos Park
+    expected_new_properties_by_jurisdiction: {unincorporated-bexar: 499, live-oak: 69, shavano-park: 68, helotes: 58, hollywood-park: 27, alamo-heights: 24, castle-hills: 22, windcrest: 22, selma: 22, converse: 18, schertz: 13, universal-city: 13, kirby: 12, hill-country-village: 10, olmos-park: 8, fair-oaks-ranch: 8, st-hedwig: 7, china-grove: 7, elmendorf: 7, somerset: 6, terrell-hills: 2, balcones-heights: 1, leon-valley: 1, von-ormy: 1}
+    sources:
+      - rank: 0
+        key: olmos-park-civicclerk-permit-report
+        jurisdictions: olmos-park
+        source_role: primary
+        issuer: "City of Olmos Park (monthly council packet 'Permit Report' and 'Building Activity Report')"
+        url: "https://olmosparktx.api.civicclerk.com/v1/Events (council packets)"
+        history_span: "permits issued 2026-02-02..2026-10-29 (packets posted from 2026-03-18; earlier not posted)"
+        sample_count: 466
+        distinct_permits: 414
+        has_addresses: true
+        has_parcel_ids: false
+        fields: "issue date, permit no., address, owner, type/fee line, description, contractor"
+        throughput: "1 packet 9.4 s; 12 packets 94.7 s at 2 s gap, direct route, no challenge"
+        status: captured (13/13 packets, 181 MB, receipts; parsed _permit_rows.csv)
+        captured_path: olmos-park/civicclerk-council-packets/
+        expected_first_permit_properties: 244
+        refresh: "one new packet a month (~40-50 parcels)"
+      - rank: 1
+        key: tceq-txr15-construction-stormwater
+        jurisdictions: countywide (all gap jurisdictions)
+        source_role: secondary
+        issuer: "TCEQ (state construction stormwater general permit TXR150000 authorizations; not a city building permit)"
+        url: "https://data.texas.gov/resource/msah-s2rv (Central Registry, Bexar subset)"
+        history_span: "TCEQ Central Registry, multi-decade; updated daily"
+        sample_count: 27801
+        distinct_permits: 17945
+        has_addresses: "partial (9,115 rows with street address; rest location descriptions)"
+        has_parcel_ids: false
+        status: captured
+        captured_path: countywide/tceq-central-registry/bexar_storm_txr15.csv
+        matched_parcels: 1911
+        expected_new_properties: 527
+      - rank: 2
+        key: tdlr-tabs
+        jurisdictions: "gap cities (1,219 projects); San Antonio-coded 20,840 not fetched (would hold unincorporated rows)"
+        source_role: secondary
+        issuer: "TDLR Texas Architectural Barriers registrations (commercial/public/multifamily-common projects >= $50k; not a building permit)"
+        url: https://www.tdlr.texas.gov/TABS/Search
+        history_span: "2008-10..2026-11"
+        sample_count: 1219
+        has_addresses: true
+        has_parcel_ids: false
+        throughput: "1 worker 3.1 s/detail page incl. 2 s gap; 1,006 pages 3,219 s, 0 refusals"
+        status: captured (gap cities, 1,219/1,219 details)
+        captured_path: countywide/tdlr-tabs/
+        matched_parcels: 335
+        expected_new_properties: 277
+        not_harvested: "20,840 San Antonio-coded projects (~18 h at 1 worker) to find unincorporated ones"
+      - rank: 3
+        key: bexar-fm-firework-stands
+        jurisdictions: unincorporated-bexar
+        source_role: primary
+        issuer: Bexar County Fire Marshal
+        url: "https://services1.arcgis.com/8onVmslF2KXErTHT/arcgis/rest/services/Firework_Stands/FeatureServer/0"
+        history_span: "one season, no date field"
+        sample_count: 190
+        has_addresses: true
+        has_parcel_ids: false
+        status: captured
+        captured_path: unincorporated-bexar/bexar-fm-agol/firework-stands/
+        expected_new_properties: 70
+      - rank: 4
+        key: tceq-edwards-aquifer-plans
+        jurisdictions: countywide (recharge/contributing zones)
+        source_role: secondary
+        issuer: "TCEQ Edwards Aquifer protection plans (state)"
+        url: "https://data.texas.gov/resource/msah-s2rv (Central Registry, EAPP program)"
+        sample_count: 18818
+        has_addresses: partial
+        has_parcel_ids: false
+        status: captured
+        captured_path: countywide/tceq-central-registry/bexar_eapp.csv
+        expected_new_properties: 68
+      - rank: 5
+        key: tceq-wq-general-permits
+        jurisdictions: countywide
+        source_role: secondary
+        issuer: "TCEQ water-quality general permits (industrial; not construction)"
+        url: https://data.texas.gov/resource/6pm5-am5m
+        sample_count: 759
+        has_addresses: true
+        has_parcel_ids: false
+        status: captured
+        captured_path: countywide/tceq-wq-general-permits/bexar.csv
+        expected_new_properties: 57
+      - rank: null
+        key: bexar-mat-nocosa-plats
+        jurisdictions: unincorporated-bexar + non-San Antonio cities
+        source_role: primary
+        issuer: Bexar County Public Works (master address table x BCAD x recorded plat)
+        url: "https://maps.bexar.org/arcgis/rest/services/PW/BxCoOpenGov/MapServer/30"
+        history_span: "plat record dates 1870s..2026"
+        sample_count: 272168
+        has_addresses: true
+        has_parcel_ids: true
+        status: "captured (273/273 pages, 248,342 parcels) — used only for jurisdiction attribution"
+        captured_path: unincorporated-bexar/bexar-mat-nocosa/
+        note: "Subdivision plat approvals, NOT permits; ~136,000 unincorporated parcels carry a plat record. Counted as 0 new permits; needs an operator decision before any use."
+      - rank: null
+        key: bexar-fm-occupancies
+        jurisdictions: unincorporated-bexar
+        source_role: primary
+        issuer: Bexar County Fire Marshal
+        url: "https://services1.arcgis.com/8onVmslF2KXErTHT/arcgis/rest/services/Bexar_Unincorporated_Businesses_FM/FeatureServer/2"
+        sample_count: 2400
+        status: captured (occupancy register, not permits; 1,202 parcels; not counted)
+    none_found:
+      mgo_cities_and_lytle: "agenda packets, minutes, newsletters, ArcGIS: no per-permit lists. Shavano Park packets carry counts only; Olmos Park and Terrell Hills monthly building reports exist but packets are not posted. Windcrest Cloudflare block; Lytle timeout."
+      paper_cities: "Schertz (GIS 31 'Developing in Schertz' projects only; Laserfiche packets project-level), Fair Oaks Ranch (Municode blob packets, no permit list), Kirby, Selma (timeout), Elmendorf, Sandy Oaks (files.heygov.com blocked), Hollywood Park (counts only), Grey Forest, China Grove, St. Hedwig, Somerset: none. Castle Hills unreachable (timeout) — 'Monthly Department Reports' archive unseen."
+      unincorporated: "OpenGov record search off; GovPilot septic permits (Bexar County Environmental Services is the OSSF agent, ~816/yr) not published; Commissioners Court agendas list plat numbers only; www.bexar.org 429 + challenge."
+      vendors: "BuildZoom challenge on terms page (terms unread); Shovels, ConstructConnect, BuildFax, Construction Monitor, Dodge: login/paywall or anti-scraping terms."
+      retried_2026_11_27_headed_and_mia: "Plain headed Chromium (own UA) + Mullvad us-mia-wg-socks5-001: Castle Hills/Selma/Lytle/Fair Oaks Ranch CivicPlus hosts time out on direct and mia; Fair Oaks Ranch agendas on fairoaksranch-tx.municodemeetings.com (39 captured, no permit lists); Schertz Destiny 72437 (mia) none; Windcrest AgendaCenter blocked, CivicClerk packets 2009-2026 totals only; files.heygov.com 403/block; bexar.org second page challenged; BuildZoom terms forbid scraping (dropped); Tyler Municipal Online Services Building Projects (Live Oak, Alamo Heights, Helotes, Fair Oaks Ranch) login, not used."
+      bcad: "Harris Govern portal has no permit endpoint (building-permit-types 404); bcad.org no permit download."
+  bulk_sources_round3_2026_11_27:
+    baseline: "Atlas #199 (open, head 583e5635): 379,111 of 752,257 properties with a permit (50.40%)"
+    first_permit_rule: "BCAD parcel with no permit in #199; union deduped by parcel; union file ~/bexar-data/permits-issuers2/_research/union-r3.json"
+    tier_a_issued_permits_first_permit_parcels: 3501
+    tier_a_and_b_first_permit_parcels: 16213
+    pct_after_tier_a: 50.86
+    pct_after_tier_a_and_b: 52.55
+    tier_b_note: "applications, approvals, orders, state registrations, federal determinations and utility connections; operator decision needed before they count as permits"
+    sources:
+      - key: sa-demolition-1998-2020
+        tier: A
+        jurisdictions: san-antonio
+        source_role: primary
+        url: "https://services.arcgis.com/g1fRTDLeMgspWrYp/arcgis/rest/services/DemolitionLocations/FeatureServer/1"
+        record_kind: "issued demolition permits (Hansen)"
+        history_span: "1998-01..2020-01"
+        sample_count: 5351
+        has_addresses: true
+        identifiers: "address + BCAD PropID"
+        status: captured
+        captured_path: san-antonio/arcgis-demolitionlocations/
+        matched_parcels: 4148
+        expected_first_permit_properties: 966
+      - key: sa-dsd-demo-2020-2022
+        tier: A
+        jurisdictions: san-antonio
+        source_role: primary
+        url: "City ArcGIS DSD_DemoPermits_220810 (services.arcgis.com/g1fRTDLeMgspWrYp)"
+        record_kind: "demolition permits"
+        history_span: "2020..2022"
+        sample_count: 774
+        has_addresses: true
+        identifiers: "address"
+        status: captured
+        captured_path: san-antonio/arcgis-dsd-demopermits-220810/
+        matched_parcels: 456
+        expected_first_permit_properties: 15
+      - key: sa-row-permits-12mo
+        tier: A
+        jurisdictions: san-antonio
+        source_role: primary
+        url: "https://services.arcgis.com/g1fRTDLeMgspWrYp/arcgis/rest/services/ROW_Permitting/FeatureServer/0"
+        record_kind: "right-of-way permits (work-site address)"
+        history_span: "rolling 12 months (2025-11..2026-11)"
+        sample_count: 16792
+        has_addresses: true
+        identifiers: "address"
+        status: captured
+        captured_path: san-antonio/arcgis-row-permitting/
+        matched_parcels: 9986
+        expected_first_permit_properties: 2260
+      - key: sa-applications-2026-nogs
+        tier: B
+        jurisdictions: san-antonio
+        source_role: primary
+        url: "https://data.sanantonio.gov/datastore/dump/<resource_id> (CKAN building-permits: Applications Submitted)"
+        record_kind: "permit applications incl. CO, tree, sign, fence, demolition"
+        history_span: "2026"
+        sample_count: 69991
+        has_addresses: true
+        identifiers: "address"
+        status: captured
+        captured_path: san-antonio/ckan-lbd/
+        matched_parcels: 29954
+        expected_first_permit_properties: 965
+      - key: sa-historic-coa-2014-2026
+        tier: B
+        jurisdictions: san-antonio
+        source_role: primary
+        url: "City ArcGIS Certificates_of_Appropriateness/FeatureServer/0"
+        record_kind: "historic certificates of appropriateness (approvals)"
+        history_span: "2014-10..2026-11"
+        sample_count: 42868
+        has_addresses: true
+        identifiers: "address + PropID"
+        status: captured
+        captured_path: san-antonio/arcgis-certificates-of-appropriateness/
+        matched_parcels: 10065
+        expected_first_permit_properties: 1352
+      - key: sa-bsb-demolition-orders
+        tier: B
+        jurisdictions: san-antonio
+        source_role: primary
+        url: "City ArcGIS BSB_Orders/0"
+        record_kind: "Building Standards Board demolition orders"
+        history_span: "2013..2019"
+        sample_count: 594
+        has_addresses: true
+        identifiers: "address + PropID"
+        status: captured
+        captured_path: san-antonio/arcgis-bsb-orders/
+        matched_parcels: 547
+        expected_first_permit_properties: 200
+      - key: tdhca-mh-installations
+        tier: B
+        jurisdictions: countywide
+        source_role: secondary
+        url: "https://mhweb.tdhca.state.tx.us/mhweb/ (installation records download, GET session flow)"
+        record_kind: "state manufactured-home installation reports"
+        history_span: "2011-10..2026-11"
+        sample_count: 8201
+        has_addresses: true
+        identifiers: "site address"
+        status: captured
+        captured_path: countywide/tdhca-mh-installations/
+        matched_parcels: 2468
+        expected_first_permit_properties: 2305
+      - key: twdb-water-well-reports
+        tier: B
+        jurisdictions: countywide
+        source_role: secondary
+        url: "TWDB Submitted Driller Reports SDRDownload.zip"
+        record_kind: "state water-well driller reports (registrations)"
+        history_span: "2001..2026"
+        sample_count: 2951
+        has_addresses: true
+        identifiers: "lat/long + owner address"
+        status: captured
+        captured_path: countywide/twdb-sdr/
+        matched_parcels: 2226
+        expected_first_permit_properties: 2060
+      - key: fema-loma
+        tier: B
+        jurisdictions: countywide
+        source_role: secondary
+        url: "FEMA NFHL MapServer layer 34 (LOMC points)"
+        record_kind: "FEMA letters of map amendment (determinations)"
+        history_span: "1982..2026"
+        sample_count: 1210
+        has_addresses: true
+        identifiers: "address"
+        status: captured
+        captured_path: countywide/fema-nfhl-loma/
+        matched_parcels: 701
+        expected_first_permit_properties: 280
+      - key: fair-oaks-ranch-meter-installs
+        tier: B
+        jurisdictions: fair-oaks-ranch
+        source_role: primary
+        url: "https://services6.arcgis.com/Cnwpb7mZuifVHE6A/arcgis/rest/services/Service_Line_Public_Viewer_(LCR)/FeatureServer/1"
+        record_kind: "water meter installs (connections; dates partly batch-assigned)"
+        history_span: "1975..2026"
+        sample_count: 3264
+        has_addresses: true
+        identifiers: "address"
+        status: captured
+        captured_path: fair-oaks-ranch/arcgis-lcr-service-lines/
+        matched_parcels: 1512
+        expected_first_permit_properties: 1503
+      - key: alamo-heights-arb-cases
+        tier: B
+        jurisdictions: alamo-heights
+        source_role: primary
+        url: "City WordPress media: Architectural Review Board results PDFs"
+        record_kind: "board design/demolition approvals before permit"
+        history_span: "2015..2026"
+        sample_count: 668
+        has_addresses: true
+        identifiers: "address"
+        status: captured
+        captured_path: alamo-heights/arb-results/
+        matched_parcels: 214
+        expected_first_permit_properties: 206
+      - key: tdhca-mh-ownership
+        tier: B
+        jurisdictions: countywide
+        source_role: secondary
+        url: "https://mhweb.tdhca.state.tx.us/mhweb/ (ownership records download)"
+        record_kind: "state manufactured-home title/ownership records"
+        history_span: "1982-03..2026-11"
+        sample_count: 31275
+        has_addresses: "partial (19,845 rows with a location address)"
+        identifiers: "location address"
+        status: captured (90/90 half-year windows, 31.3 min, 0 refusals; raw zips hold owner/lienholder names - keep private)
+        matched_parcels: 6489
+        expected_first_permit_properties: 5967
+        captured_path: countywide/tdhca-mh-ownership/
+    no_gain: "City Permits_Issued FeatureServer (= published CKAN); TxDOT signs (no date); StratMap 911 points (single load date); SAWS service-line inventory (no dates); County AGOL re-scan; ESDs; water utilities; Converse/Universal City/Live Oak GIS"
+destination:
+  writes_in_scope: false
+  note: "Stage 1: no Query DB or Persist writes; destination proof deferred to stage 2 (bootstrap-oracle-infra)."
+
+publication:
+  in_scope: false
+  note: "Stage 1: no hash/upload/Atlas PR."
+  elephant_cli: "Elephant CLI 2 (experimental), chosen by the operator 2026-11-26; build recorded under cli below"
+
+enrichment: {}
+
+approved_exceptions:
+  - gate: parcel
+    approved_by: Utku Ozdil (operator)
+    approved_at: "2026-11-26"
+    reason: "Canonical denominator is the BCAD 2026 certified roll (752,257 real and mobile-home accounts), not the GIS layer (723,651 distinct BCAD IDs; 3.8% gap). Seed the ~28.6k gap from a BCAD account list (HGO advanced-search-zip by neighborhoodCode), never from GIS."
+    canonical_denominator: 752257
+    seed_decision: "Seed missing accounts from the BCAD account list; join GIS geometry only where a feature exists; never fabricate geometry"
+    excluded_population: "personal (44,232) and mineral (1,139) accounts; 5,466 GIS rows with non-positive placeholder IDs; retired IDs (HGO 204)"
+    coverage_effect: "County group grows from 723,651 to the BCAD account count; GIS-only placeholder rows flagged for review, not re-published as accounts"
+
+cli:
+  name: Elephant CLI 2 (experimental)
+  chosen_by: operator, 2026-11-26
+  version: 2.0.0-alpha.0
+  build_commit: 94db3af645d575a43462f3249978415585a271f0
+  target: aarch64-apple-darwin
+  archive: https://github.com/elephant-xyz/elephant-cli/releases/download/build-94db3af645d575a43462f3249978415585a271f0/elephant-cli-aarch64-apple-darwin.tar.gz
+  archive_sha256: 0e60ffe9e56da646a03c97a886db2ba33b4422662f2e94de8cf292b9a36d27bd
+  install_dir: /tmp/bexar-cli/elephant-cli-2 (outside the repo; 1.x not on PATH)
+  obscura: "not installed (not needed: BCAD/Tax Office/SmartGov/Leon Valley are plain HTTP; Clerk is Cloudflare-challenged and uses the approved-profile runner)"
+  commands_run: [--version, --help, prepare --help, transform --help]
+
+pilot:
+  status: bcad-and-clerk-run
+  run_at: "2026-11-26"
+  cli: "Elephant CLI 2 2.0.0-alpha.0, build 94db3af645d575a43462f3249978415585a271f0 (prepare, transform, validate, hash packed, CAR validate, export-tables)"
+  converters: "copied unchanged into skills/use-oracle/runtime/counties/bexar/{bcad,clerk}; this checkout's bcad/scripts/capture.py drops property-taxing-jurisdiction-and-rate and adds WORKERS"
+  scratch: /tmp/bexar-pilot
+  bcad:
+    seed: "25 from /tmp/bexar-pilot-seeds/bcad.csv (published Atlas seed rows) + 5 gap accounts (seeded from the advanced-search-zip export request)"
+    gap_sample: "4 neighborhoods exported (909 distinct accounts); 41 not in the published group (36 mobile homes on park lots, 5 real); pilot used 1011042, 1164732, 1378695, 1417468, 685534"
+    captured: 28
+    not_capturable: "2 retired IDs (1107918, 471009; HTTP 204), not retried"
+    year_fallback_2027: 3
+    transformed: 28
+    validation_errors: 0
+    capture_rate: "30 accounts in 9.6 s at 32 workers (~8 calls/account); projected ~12k accounts/h sustained, ~63 h for 752k on one egress (2-call probe repeats 2 calls; reuse would save ~22%)"
+  clerk:
+    pages_captured: 40
+    pages_ready_first_pass: "33/37 at 4 workers (1 HTTP 429, 3 no data frame in 30 s); 7/7 retried at 1 worker"
+    deed_rows_captured: 7916
+    targeted_instruments: "12 instruments from the BCAD pilot deed histories, resolved to recorded dates by quickSearch (12/12 single match except pre-2000 503231, 3 years; volume/page picks the 1982 deed)"
+    linked_deeds: 12
+    linked_properties: 11
+    linked_from_random_seed_days: 0
+    unlinked_rows: 7904
+    transformed: 11
+    rate: "4 workers ~1,500 pages/h effective with failures; 1 worker ~5 s/page; HTTP 429 appeared at 4 workers right after a 12-request burst"
+  merge:
+    rule: "for each linked Clerk deed (instrument number, or volume/page), Clerk sales_history/deed/file/grantees replace BCAD's records for that deed; unlinked BCAD deeds stay; each record keeps its own source_http_request; orphaned BCAD grantees removed"
+    tool: /tmp/bexar-pilot/merge/merge_county.py (pilot tool, not in the repo)
+    deeds_replaced: 12
+    unmatched: 0
+    validation_errors: 0
+  car:
+    path: /tmp/bexar-pilot/bexar-county-pilot.car
+    root: baguqeera56gk5berhh3s4vungcbrrfjnmg4vp5v7xxoywbdis5t7awobsooa
+    blocks: 142
+    properties: 28
+    data_groups_validated: 56
+    checks: "integrity 0, root 0, index 0, graph 0, lexicon 0, orphans 0 — CAR passed every check"
+    property_cid_equal_to_atlas: "23/23 published accounts"
+  tables:
+    root: baguqeerarasbyjca5xixfkphoeifirpvi2bzxtbybsexwk3jlvkrn2zennfa
+    tables: 31
+    parts: 31
+    notes: "sales_history 69 rows vs 71 sales_history_has_deed edges: identical same-day sales_history records share one CID"
+  publication_blockers:
+    - "BCAD County output has no geometry/parcel_has_geometry; the published County group has 729,267 geometry rows. A replacement archive must carry the published geometry or it would be dropped."
+    - "Merge tool must move into the county runtime with tests before a full run."
+  not_run: [tax-office]
+  permits:
+    run_at: "2026-11-26"
+    converters: "copied unchanged into skills/use-oracle/runtime/counties/bexar/{sa-permits,city-permits}"
+    operator_defaults: "request_identifier = permit number (set after the CLI 2 transform by /tmp/bexar-pilot/tools/permit_rid.py, because CLI 2 handler mode stamps the parcel id); county storm-water permits kept unlinked; SA legacy deduped against published post-2020-11-30 permits and the Accela subset"
+    sa_legacy:
+      export_days: "24/25 captured (2020-11-27 Thanksgiving: no rows), 6,923 rows, 114 s at 4 workers (~219k rows/h), 0 retries"
+      detail_pages: "24/24 at 4 workers, 4 retried after a 90 s timeout, p50 56 s/page"
+      linked: "3,131/6,923 (45%) to 2,506 BCAD properties by exact address"
+      unlinked: "3,792 (3,328 no exact match, 310 no street number, 154 ambiguous)"
+      transformed: "24 sample properties, 54 permits"
+      validation_errors: 0
+      duplicates: "0 within pilot; 0 shared with the 451,849 published permits; 74 of 3,695 rows (2%) also in the Accela converted subset (COO 37, COMBLDGGEN 19, TREEPERM 18); Legacy kept, Accela copy dropped"
+      published_records_fetch: "24 properties from a public IPFS gateway in 768 s (slow; use the exported county tables for a full run)"
+    city:
+      smartgov: "25/25 pages at 4 workers in 30 s (~3,000/h); Converse 11/13 linked, Universal City 11/12 (1 Guadalupe id)"
+      leon_valley: "25/25 PDFs in 80 s (1 s spacing); 2,870 records extracted overall; pilot linked 93/141 rows (66%, 6 per PDF); full-row linking stopped at 365 rows after 10.5 min (one GIS query per row, ~1.7 s); 69% linked on that partial run"
+      balcones_heights: "1 search, 37 records, 35 linked, 2 ids not in BCAD"
+      storm_water: "8 sampled features (1,2,8,23,27,161,197,208); 5 matched a parcel by point, all kept unlinked per operator default"
+      transformed: "112 properties, 143 permits (7 linked parcels held only non-improvement records)"
+      validation_errors: 0
+      duplicates: "0 duplicate permit numbers"
+    car:
+      path: /tmp/bexar-pilot/bexar-property_improvement-pilot.car
+      root: baguqeeraprtvyyyixnjxt2tn5mhygx5ib4upyoxn4ude3dw4nb3o3rjfk7aq
+      blocks: 682
+      properties: 136
+      data_groups_validated: 272
+      checks: "integrity 0, root 0, index 0, graph 0, lexicon 0, orphans 0; CAR passed every check"
+      property_cid_equal_to_atlas: "136/136"
+    tables:
+      root: baguqeera27l2ca5cfa4viqyuph3bmxytf5x7i3gtib36qk7xpggssc4dr2dq
+      tables: 7
+      parts: 7
+      property_improvement_rows: 197
+    problems:
+      - "City link step queries the GIS layer once per Leon Valley row (~1.7 s); match against the exported county situs table locally for a full run"
+      - "SA exact-address linking leaves 55% unlinked (mostly suffix/format variants); a suffix-insensitive rule needs validation in query-db-loading-matching"
+      - "No contractor, valuation or inspection records written (no Texas licence lookup in scope; lexicon/CLI conflict on inspection)"
+
+full_collection:
+  permits:
+    started_at: "2026-11-26"
+    egress: "direct US VPN tunnel (Houston, AS212238), no proxy"
+    cli: "Elephant CLI 2 build 94db3af (transform/validate after capture; no hash/upload)"
+    atlas_tables_copy:
+      path: ~/bexar-data/atlas/permits/
+      manifest: ~/bexar-data/atlas/permits/MANIFEST.json
+      tables: "county_address, county_address_has_parcel, county_parcel, county_property (TX/bexar/county) and pi_property_improvement (TX/bexar/property_improvement), by part CID, read-only; row counts equal Persist; byte-identical to the independent city-session copy"
+    local_matcher:
+      module: skills/use-oracle/runtime/counties/bexar/common/atlas_index.py
+      sa_pilot_link_counts: "unchanged: linked 2,726 street+zip + 405 street-unique, unlinked 3,328 unmatched / 310 no number / 154 ambiguous; same unlinked permit set"
+      city_pilot_link_counts: "unchanged: 150 linked, same Property IDs; SWQ 8 unlinked (operator default); 7 s vs 274 s with GIS queries"
+      leon_valley_all_pilot_rows: "1,540 / 2,800 linked (55%), 1,117 no match, 80 ambiguous, 63 unparseable"
+    sa_legacy:
+      root: ~/bexar-data/sa-permits/
+      command: ~/bexar-data/sa-permits/run.sh
+      scope: "issued 1998-01-01..2021-12-31 in 7-day windows (never crossing 2020-11-29/30), exports only"
+      progress: ~/bexar-data/sa-permits/progress.json
+      dedupe: "sa_dedupe.py runs at the end: drop A/P # equal to a published permit number; list Accela copies of Legacy permits to drop"
+    city:
+      root: ~/bexar-data/city-permits/
+      command: ~/bexar-data/city-permits/run.sh
+      progress: ~/bexar-data/city-permits/progress.json
+      sources: "Cloudpermit Balcones Heights, SWQ (unlinked), Leon Valley PDFs, SmartGov Converse and Universal City (enumeration + details at 4 workers)"
