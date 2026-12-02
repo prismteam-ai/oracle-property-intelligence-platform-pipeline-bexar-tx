@@ -1,0 +1,10 @@
+import { chromium } from "playwright-core";
+const b = await chromium.connectOverCDP("http://127.0.0.1:9333");
+const ctx = b.contexts()[0];
+let page = ctx.pages().find(p => p.url().includes("documents-on-demand"));
+if (!page) page = await ctx.newPage();
+await page.goto("https://conversecitytx.documents-on-demand.com/", { waitUntil: "load" }).catch(e=>console.log("goto", e.message));
+await page.bringToFront();
+await page.waitForTimeout(8000);
+console.log("title", await page.title(), page.url());
+process.exit(0);

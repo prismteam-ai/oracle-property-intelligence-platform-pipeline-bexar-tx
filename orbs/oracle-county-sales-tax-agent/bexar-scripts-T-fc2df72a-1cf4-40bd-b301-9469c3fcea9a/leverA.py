@@ -1,0 +1,13 @@
+import duckdb
+c=duckdb.connect('/tmp/bx/bx.duckdb')
+c.sql("create or replace table clerk as select * from read_json('/tmp/bx/f/clerk__rows.jsonl.gz', format='newline_delimited', columns={docId:'VARCHAR',docNumber:'VARCHAR',docType:'VARCHAR',vol:'VARCHAR',pg:'VARCHAR',recorded:'VARCHAR',instrument_date:'VARCHAR',file:'VARCHAR',links:'JSON',unlinked:'VARCHAR'})")
+print(c.sql("select count(*), count(distinct docNumber), sum(case when links is null then 1 else 0 end), min(strptime(recorded,'%m/%d/%Y')), max(strptime(recorded,'%m/%d/%Y')) from clerk").fetchall())
+print(c.sql("select docType,count(*) from clerk group by 1 order by 2 desc limit 15").fetchall())
+c.sql("create or replace table ns as select * from '/tmp/bx/f/nosales__nosales.parquet'")
+print(c.sql("describe ns").fetchall())
+c.sql(r"create or replace table legal_inst as select pid, unnest(regexp_extract_all(legal,'(?:DEED|DOC|INST|QCD|GWD|WD|SWD|DOC#|#)\s*#?\s*((?:19|20)\d{9})',1)) inst from ns")
+c.sql(r"create or replace table legal_inst_any as select pid, unnest(regexp_extract_all(legal,'\b((?:19|20)\d{9})\b',1)) inst from ns")
+print('props with any 11-digit inst in legal', c.sql("select count(distinct pid) from legal_inst_any").fetchall())
+print('props with deed-keyword inst', c.sql("select count(distinct pid) from legal_inst").fetchall())
+print('hits in clerk', c.sql("select count(distinct l.pid), count(*) from legal_inst_any l join clerk k on k.docNumber=l.inst").fetchall())
+print(c.sql(r"select regexp_extract(upper(legal),'(\w+)\s*#?\s*(?:19|20)\d{9}',1) kw, count(*) from ns where regexp_matches(legal,'(?:19|20)\d{9}') group by 1 order by 2 desc limit 20").fetchall())

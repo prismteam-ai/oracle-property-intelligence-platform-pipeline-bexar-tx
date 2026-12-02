@@ -1,0 +1,373 @@
+#!/usr/bin/env -S python3 -I
+"""buildsa-permits build: BuildSA search exports -> scope -> BCAD link -> one prepared ZIP per property.
+
+  build <capture-root> <work-dir>
+
+<capture-root> is one BuildSA capture part (tools/aca-run.mjs): window exports <Module>_<start>_<end>.csv, each
+with a .receipt.json, in <capture-root>/buildsa-raw/ or directly in <capture-root>; state.json is optional (its
+`failed` windows that never completed are reported). Every window whose CSV sha256 and row count equal its
+receipt is read; others are skipped and listed. Parts are built one at a time, each appended to the group of
+the part before it (BEXAR_PUBLISHED_PI_DIR), so a rerun on a new part never re-reads earlier windows.
+
+Steps (every count is in build-report.json):
+  1. dedupe   one row per Record Number; the first window in (module, start, end) order wins, so a record
+              in both a week window and the month window around it is read once
+  2. scope    drop temporary records (TMP), converted Hansen masters (<seq>-<A/P#>, already in the
+              Legacy track), Record Types not in transform/handler.js RECORD_TYPE, and records whose
+              Status says the permit was never issued (NOT_ISSUED)
+  3. link     Address -> street key + zip, then the sa-permits rules (../sa-permits/lib/situs_link.py)
+              against the situs TSV of the Atlas county tables
+  4. dedupe   against the group appended to (BEXAR_PUBLISHED_PI_DIR: property_improvement.parquet +
+              parcel.parquet): drop a permit whose number is a BuildSA record of an earlier part (source
+              aca-prod.accela.com) wherever it is, and a linked permit whose number is already a
+              permit_number or request_identifier of the group: on the same property
+              (already_published_on_property) or on another one (number_published_on_other_property:
+              the permit is in Atlas already; a second copy would put it on two properties)
+  5. prepared ../sa-permits/build ZIP layout; Seed parcel/address and County property from local files
+              (../sa-permits/lib/published_local.py), written <pid>.zip.tmp -> <pid>.zip
+Writes only inside <work-dir>: prepared/*.zip, build-report.json, links.jsonl, unlinked.jsonl,
+dropped.jsonl, situs.tsv (when regenerated). Prints one JSON summary line on stdout.
+Env: BEXAR_ATLAS_DIR (county_address/_has_parcel/_parcel/_property.parquet), BEXAR_SEEDS,
+BEXAR_LEXICON_DIR, BEXAR_SITUS_TSV (optional), BEXAR_PUBLISHED_PI_DIR.
+"""
+import collections
+import csv
+import hashlib
+import json
+import os
+import re
+import sys
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SA = os.path.join(HERE, "..", "sa-permits")
+VENDOR = os.path.join(HERE, "..", "..", "vendor", "oracle-bexar")
+sys.path.insert(0, os.path.join(SA, "lib"))
+sys.path.insert(0, os.path.join(VENDOR, "common"))
+import addr_norm  # noqa: E402
+import atlas_index  # noqa: E402  (vendored, unchanged)
+import published_local  # noqa: E402
+import situs_link  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+DATA = os.path.expanduser("~/bexar-data")
+ATLAS = os.environ.get("BEXAR_ATLAS_DIR", os.path.join(DATA, "atlas", "county2"))
+SEEDS = os.environ.get("BEXAR_SEEDS", os.path.join(ATLAS, "published-seeds.jsonl"))
+LEXICON = os.environ.get("BEXAR_LEXICON_DIR", os.path.join(DATA, "converted", "_work", "lexicon"))
+SITUS_TSV = os.environ.get("BEXAR_SITUS_TSV")
+PUBLISHED_PI_DIR = os.environ.get("BEXAR_PUBLISHED_PI_DIR")
+# Optional {ap_number, bcad_prop_id, rule} JSONL(.gz), as sa-permits BEXAR_SA_LINKS_FILE: when set, only
+# listed records are linked, each to its listed property, and the address rules are not used.
+LINKS_FILE = os.environ.get("BEXAR_BUILDSA_LINKS_FILE")
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+
+# Statuses of records that were never issued (applications withdrawn or still in review or payment).
+# Already-published records in these statuses: 0.3% of the published BuildSA numbers.
+NOT_ISSUED = {"Withdrawn", "Under Review", "Fees Due", "Fees Past Due", "Additional Info Required",
+              "Denied", "Void", "Renewal In Process", ""}
+HANSEN_COPY = re.compile(r"^\d+-\d+$")
+WINDOW_RE = re.compile(r"^([A-Za-z]+)_(\d{4}-\d{2}-\d{2})_(\d{4}-\d{2}-\d{2})\.csv$")
+BUILDSA_HOST = "aca-prod.accela.com"
+
+# Accela "Address": "<number> <street> [unit] <city>, TX <zip>" (city names of Bexar and its ETJ).
+CITIES = sorted(["SAN ANTONIO", "CITY OF SAN ANTONIO ETJ", "SAN ANTONIO ETJ", "CITY OF SAN ANTONIO", "ALAMO HEIGHTS",
+                 "BALCONES HEIGHTS", "CASTLE HILLS", "CHINA GROVE", "CIBOLO", "CONVERSE", "ELMENDORF", "FAIR OAKS RANCH",
+                 "GREY FOREST", "HELOTES", "HILL COUNTRY VILLAGE", "HOLLYWOOD PARK", "KIRBY", "LEON VALLEY", "LIVE OAK",
+                 "LYTLE", "OLMOS PARK", "SANDY OAKS", "SCHERTZ", "SELMA", "SHAVANO PARK", "SOMERSET", "ST HEDWIG",
+                 "SAINT HEDWIG", "TERRELL HILLS", "UNIVERSAL CITY", "VON ORMY", "WINDCREST", "ADKINS", "ATASCOSA",
+                 "BOERNE", "MACDONA", "BULVERDE", "GARDEN RIDGE", "MARION", "LACKLAND AFB", "RANDOLPH AFB",
+                 "FORT SAM HOUSTON", "JBSA"], key=len, reverse=True)
+CITY_RE = re.compile(r"[,\s]+(?:" + "|".join(re.escape(c) for c in CITIES) + r")\s*$")
+UNIT_RE = re.compile(r"\s+(?:APT|UNIT|STE|SUITE|BLDG|#)\b.*$|\s+#.*$")
+
+
+# Accela writes a unit as trailing number tokens after the street suffix ("2230 SE MILITARY DR 102");
+# numbered routes keep theirs ("N US HWY 281", "N LOOP 1604 E").
+ROUTE_WORDS = {"HWY", "HIGHWAY", "LOOP", "FM", "IH", "I", "US", "SH", "RR", "SPUR", "RTE", "ROUTE", "STATE", "INTERSTATE"}
+
+
+def strip_trailing_unit(a):
+    t = a.split()
+    for i in range(len(t) - 2, 1, -1):  # last street suffix with a name before it
+        if addr_norm.SUFFIXES.get(t[i]) and not ROUTE_WORDS & set(t[1:i + 1]):
+            tail = t[i + 1:]
+            if tail and tail[0] in addr_norm.DIR_ABBR | set(addr_norm.DIRECTIONALS):
+                tail = tail[1:]
+                i += 1
+            if tail and any(ch.isdigit() for ch in tail[0]):
+                return " ".join(t[:i + 1])
+            return a
+    return a
+
+
+def split_address(addr):
+    """-> (street key, zip or '', has_number) in the situs TSV form ('4851 VIEWCREST RD', '78217'), or None."""
+    a = " ".join((addr or "").upper().split())
+    m = re.search(r"(?:,?\s*(?:TX|TEXAS))?(?:,?\s*\b(\d{5})(?:-\d{4})?)?\s*$", a)  # state and zip optional
+    z, a = m.group(1) or "", a[:m.start()]
+    a = CITY_RE.sub("", a).strip(" ,")
+    a = strip_trailing_unit(UNIT_RE.sub("", a).strip(" ,"))
+    if not a:
+        return None
+    return a, z, bool(re.match(r"\d+[A-Z]?\s+\S", a))
+
+
+def record_types():
+    """Record Types in scope: the keys of transform/handler.js RECORD_TYPE (one quoted key per line)."""
+    js = open(os.path.join(HERE, "transform", "handler.js")).read()
+    body = js[js.index("export const RECORD_TYPE = {"):]
+    body = body[:body.index("\n};")]
+    return set(re.findall(r"^\s*'([^']+)': \[", body, re.M))
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def write_zip(path, files):
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, v in sorted(files.items()):
+            zi = zipfile.ZipInfo(n, date_time=ZIP_TIME)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            z.writestr(zi, v if isinstance(v, str) else json.dumps(v, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def write_json(path, obj, **kw):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, **kw)
+    os.replace(tmp, path)
+
+
+def published_numbers(pi_dir):
+    """Of the group appended to: (BCAD prop_id, number) pairs, all numbers (permit_number, request_identifier),
+    and the numbers of its BuildSA records (earlier parts)."""
+    par = pq.read_table(os.path.join(pi_dir, "parcel.parquet"), columns=["property_cid", "parcel_identifier"])
+    pid = dict(zip(par.column("property_cid").to_pylist(), par.column("parcel_identifier").to_pylist()))
+    t = pq.read_table(os.path.join(pi_dir, "property_improvement.parquet"),
+                      columns=["property_cid", "permit_number", "request_identifier", "source_http_request"])
+    pairs, numbers, buildsa = set(), set(), set()
+    for pc, a, b, src in zip(*(t.column(c).to_pylist() for c in t.column_names)):
+        ours = BUILDSA_HOST in (src or "")
+        for x in (a, b):
+            if x is not None:
+                pairs.add((str(pid[pc]), str(x).strip()))
+                numbers.add(str(x).strip())
+                if ours:
+                    buildsa.add(str(x).strip())
+    return pairs, numbers, buildsa
+
+
+def windows(root):
+    """[(module, start, end, csv path)] of the window exports in root/buildsa-raw or root, in dedupe order."""
+    d = os.path.join(root, "buildsa-raw") if os.path.isdir(os.path.join(root, "buildsa-raw")) else root
+    out = []
+    for f in os.listdir(d):
+        m = WINDOW_RE.match(f)
+        if m:
+            out.append((*m.groups(), os.path.join(d, f)))
+    return sorted(out)
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: build <capture-root> <work-dir>", file=sys.stderr)
+        return 2
+    if not PUBLISHED_PI_DIR:
+        print("set BEXAR_PUBLISHED_PI_DIR (property_improvement.parquet of the group appended to)", file=sys.stderr)
+        return 2
+    t0 = time.time()
+    root, work = os.path.abspath(os.path.expanduser(argv[1])), os.path.abspath(os.path.expanduser(argv[2]))
+    if work == root or work.startswith(root + os.sep):
+        print("work-dir must be outside the capture root", file=sys.stderr)
+        return 2
+    prepared = os.path.join(work, "prepared")
+    os.makedirs(prepared, exist_ok=True)
+    rep = collections.Counter()
+    by_type, by_status = collections.Counter(), collections.Counter()
+
+    wins = windows(root)
+    try:
+        state = json.load(open(os.path.join(root, "state.json")))
+    except OSError:
+        state = {}
+    have = {f"{m}|{a}|{b}" for m, a, b, _ in wins}
+    failed_open = sorted(k for k in state.get("failed", {}) if k not in have)
+
+    if SITUS_TSV:
+        situs_tsv = os.path.abspath(os.path.expanduser(SITUS_TSV))
+    else:
+        situs_tsv = os.path.join(work, "situs.tsv")
+        atlas_index.write_situs_tsv(ATLAS, situs_tsv + ".tmp")
+        os.replace(situs_tsv + ".tmp", situs_tsv)
+    index = situs_link.SitusIndex(situs_tsv)
+    scope = record_types()
+    pub_pairs, pub_numbers, pub_buildsa = published_numbers(PUBLISHED_PI_DIR)
+
+    extra_links = {}
+    if LINKS_FILE:
+        import gzip
+        for line in (gzip.open if LINKS_FILE.endswith(".gz") else open)(LINKS_FILE, "rt"):
+            x = json.loads(line)
+            extra_links[str(x["ap_number"]).strip()] = (str(x["bcad_prop_id"]), x["rule"])
+    seen = set()
+    linked = collections.defaultdict(list)
+    windows_used, windows_bad = [], []
+    out = {n: open(os.path.join(work, n + ".tmp"), "w") for n in ("links.jsonl", "unlinked.jsonl", "dropped.jsonl")}
+    for module, start, end, f in wins:
+        key = f"{module}|{start}|{end}"
+        try:
+            rec = json.load(open(f + ".receipt.json"))
+            ok = rec["sha256"] == sha256(f)
+        except (OSError, ValueError, KeyError):
+            ok = False
+        # every export header ends with a comma: drop that empty column
+        rows = [{k: v for k, v in r.items() if k} for r in csv.DictReader(open(f, encoding="utf-8-sig", newline=""))] if ok else []
+        if not ok or len(rows) != rec.get("rows"):
+            windows_bad.append(key)
+            continue
+        windows_used.append({"window": key, "file": os.path.basename(f), "sha256": rec["sha256"], "rows": len(rows)})
+        for i, r in enumerate(rows, start=2):
+            rep["input_rows"] += 1
+            n = r["Record Number"].strip()
+            if n in seen:
+                rep["duplicate_rows_within_capture"] += 1
+                continue
+            seen.add(n)
+            t, st = r["Record Type"].strip(), r["Status"].strip()
+            drop = ("temporary_record" if "TMP" in n else "converted_hansen_copy" if HANSEN_COPY.match(n)
+                    else "record_type_out_of_scope" if t not in scope else None)
+            if drop:
+                rep[f"scope:{drop}"] += 1
+                if drop == "record_type_out_of_scope":
+                    by_type[t] += 1
+                continue
+            if n in pub_buildsa:
+                rep["already_published_buildsa"] += 1
+                out["dropped.jsonl"].write(json.dumps({"permit_number": n, "reason": "already_published_buildsa", "window": key}) + "\n")
+                continue
+            if st in NOT_ISSUED:
+                rep["scope:not_issued"] += 1
+                by_status[st] += 1
+                continue
+            rep["in_scope"] += 1
+            if n in pub_numbers:
+                rep["in_scope_number_published"] += 1
+            r["_source"] = {"file": os.path.basename(f), "sha256": rec["sha256"], "csv_row": i,
+                            "captured_at": rec["captured_at"], "request": rec["request"]}
+            if LINKS_FILE:
+                if n not in extra_links:
+                    rep["not_in_links_file"] += 1
+                    continue
+                (pid_, basis), reason, k, z = extra_links[n], None, None, None
+                cands = [pid_]
+            else:
+                if "Address" not in r:  # the Fire and LandDevelopment exports have no Address column
+                    rep["unlinked:no_address_in_export"] += 1
+                    out["unlinked.jsonl"].write(json.dumps({"permit_number": n, "reason": "no_address_in_export", "type": t}) + "\n")
+                    continue
+                sa = split_address(r["Address"])
+                if sa is None:
+                    why = "unparseable_address" if r["Address"].strip() else "blank_address"
+                    rep[f"unlinked:{why}"] += 1
+                    out["unlinked.jsonl"].write(json.dumps({"permit_number": n, "reason": why, "address": r["Address"]}) + "\n")
+                    continue
+                k, z, has_number = sa
+                cands, basis, reason = index.link(k, z, has_number)
+            if reason is None:
+                if (cands[0], n) in pub_pairs:
+                    rep["already_published_on_property"] += 1
+                    out["dropped.jsonl"].write(json.dumps({"permit_number": n, "pid": cands[0], "reason": "already_published_on_property", "basis": basis, "key": k, "zip": z, "window": key}) + "\n")
+                    continue
+                if n in pub_numbers:
+                    rep["number_published_on_other_property"] += 1
+                    out["dropped.jsonl"].write(json.dumps({"permit_number": n, "pid": cands[0], "reason": "number_published_on_other_property", "basis": basis, "key": k, "zip": z, "window": key}) + "\n")
+                    continue
+                rep[f"linked:{basis}"] += 1
+                linked[cands[0]].append(json.dumps(r))
+                out["links.jsonl"].write(json.dumps({"permit_number": n, "pid": cands[0], "basis": basis, "key": k, "zip": z}) + "\n")
+            else:
+                rep[f"unlinked:{reason}"] += 1
+                out["unlinked.jsonl"].write(json.dumps({"permit_number": n, "reason": reason, "candidates": cands, "key": k, "zip": z}) + "\n")
+    for n, fh in out.items():
+        fh.close()
+        os.replace(os.path.join(work, n + ".tmp"), os.path.join(work, n))
+    del index, pub_pairs, pub_numbers, pub_buildsa
+
+    pub_recs = published_local.load(sorted(linked), SEEDS, os.path.join(ATLAS, "county_property.parquet"), LEXICON)
+    built, keep = [], set()
+    for pid in sorted(linked):
+        rows_ = [json.loads(x) for x in linked[pid]]
+        if pid not in pub_recs:
+            rep["properties_skipped_no_county_record"] += 1
+            rep["permits_skipped_no_county_record"] += len(rows_)
+            continue
+        p = pub_recs[pid]
+        write_zip(os.path.join(prepared, f"{pid}.zip"), {
+            "parcel.json": p["parcel"], "address.json": p["address"], "captures/property.json": p["property"],
+            "captures/permits.json": {"bcad_prop_id": pid, "rows": rows_},
+            "captures.json": {"version": 2, "captures": [{"name": "property", "path": "captures/property.json"},
+                                                         {"name": "permits", "path": "captures/permits.json"}]}})
+        keep.add(f"{pid}.zip")
+        rep["permits_in_prepared"] += len(rows_)
+        built.append({"pid": pid, "property_cid": p["property_cid"], "permits": [r["Record Number"] for r in rows_]})
+    stale = 0
+    for f in os.listdir(prepared):
+        if f not in keep:
+            os.remove(os.path.join(prepared, f))
+            stale += 1
+
+    def sub(prefix):
+        return {k.split(":", 1)[1]: v for k, v in sorted(rep.items()) if k.startswith(prefix)}
+    modules = collections.defaultdict(list)
+    for w in windows_used:
+        m, a, b = w["window"].split("|")
+        modules[m].append((a, b))
+    summary = {
+        "track": "buildsa-permits",
+        "capture_root": root,
+        "windows_used": len(windows_used),
+        "windows_skipped_receipt_mismatch": len(windows_bad),
+        "windows_failed_not_recaptured": failed_open,
+        "coverage": {m: [min(a for a, _ in v), max(b for _, b in v)] for m, v in sorted(modules.items())},
+        "input_rows": rep["input_rows"],
+        "unique_records": len(seen),
+        "out_of_scope": sub("scope:"),
+        "in_scope": rep["in_scope"],
+        "in_scope_number_published": rep["in_scope_number_published"],
+        "already_published_buildsa": rep["already_published_buildsa"],
+        "already_published_on_property": rep["already_published_on_property"],
+        "number_published_on_other_property": rep["number_published_on_other_property"],
+        "linked": sum(sub("linked:").values()),
+        "linked_by_basis": sub("linked:"),
+        "unlinked_by_reason": sub("unlinked:"),
+        "linked_properties": len(linked),
+        "properties_skipped_no_county_record": rep["properties_skipped_no_county_record"],
+        "prepared_zips": len(built),
+        "permits_in_prepared": rep["permits_in_prepared"],
+        "situs_tsv": {"path": situs_tsv, "sha256": sha256(situs_tsv), "regenerated": not SITUS_TSV},
+        "stale_files_removed": stale,
+        "seconds": round(time.time() - t0, 1),
+        "links_file": {"path": LINKS_FILE, "sha256": sha256(LINKS_FILE), "rows": len(extra_links),
+                       "not_in_links_file": rep["not_in_links_file"]} if LINKS_FILE else None,
+    }
+    write_json(os.path.join(work, "build-report.json"), {
+        "summary": summary, "report": dict(sorted(rep.items())),
+        "out_of_scope_record_types": dict(by_type.most_common()), "not_issued_by_status": dict(by_status.most_common()),
+        "windows_used": windows_used, "windows_skipped_receipt_mismatch": windows_bad,
+        "inputs": {"atlas": ATLAS, "seeds": SEEDS, "lexicon": LEXICON, "published_pi_dir": PUBLISHED_PI_DIR},
+        "built": built}, indent=1)
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

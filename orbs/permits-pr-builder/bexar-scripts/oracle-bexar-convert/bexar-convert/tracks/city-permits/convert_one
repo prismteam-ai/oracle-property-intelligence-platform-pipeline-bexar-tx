@@ -1,0 +1,49 @@
+#!/bin/bash
+# city-permits convert_one: one prepared ZIP -> one property directory ready for `elephant-cli validate`.
+#   convert_one <prepared.zip> <out-prop-dir>
+# As vendor/oracle-bexar/city-permits/run-samples.sh: two elephant-cli transforms (offline),
+#   transform/handler.js       --data-group "Property Improvement"
+#   transform/seed-handler.js  --data-group Seed   (exact published parcel/address)
+# both unzipped flat into the property dir, then vendor common/permit_rid.py sets each
+# property_improvement's request_identifier = permit_number. Work happens in a private mktemp dir
+# beside <out-prop-dir>; the result replaces <out-prop-dir> with one rename. Safe in parallel.
+# Exit 0 ok; 1 with one stderr line (incl. "no property_improvement written" when every permit
+# of the parcel is out of scope). BEXAR_SEED_CID (default seed-cid.txt) is checked against the
+# Seed root the CLI wrote.
+set -uo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VENDOR="$HERE/../../vendor/oracle-bexar"
+CLI="${ELEPHANT_CLI:-$HOME/bexar-data/bin/elephant-cli}"
+PY="${PYTHON:-$HOME/bexar-data/venv/bin/python3}"
+die() { echo "convert_one: $*" >&2; exit 1; }
+[ $# -eq 2 ] || die "usage: convert_one <prepared.zip> <out-prop-dir>"
+ZIP="$1"; OUT="${2%/}"
+[ -f "$ZIP" ] || die "no such prepared zip: $ZIP"
+SEED_CID="${BEXAR_SEED_CID:-$(cat "$HERE/seed-cid.txt" 2>/dev/null)}"
+[ -n "$SEED_CID" ] || die "no Seed data-group CID (set BEXAR_SEED_CID or write $HERE/seed-cid.txt)"
+pkg() { # <src.js> <dest.zip>: handler package with handler.js at its root, rebuilt atomically when stale
+  if [ ! -s "$2" ] || [ "$1" -nt "$2" ]; then
+    local t; t="$(mktemp -d "${TMPDIR:-/tmp}/city-pkg.XXXXXX")" || return 1
+    cp "$1" "$t/handler.js" && (cd "$t" && zip -qX p.zip handler.js) && mv -f "$t/p.zip" "$2"; rm -rf "$t"
+  fi
+  [ -s "$2" ]
+}
+pkg "$VENDOR/city-permits/transform/handler.js" "$HERE/pi.zip" || die "cannot build pi.zip"
+pkg "$VENDOR/city-permits/transform/seed-handler.js" "$HERE/seed.zip" || die "cannot build seed.zip"
+PARENT="$(dirname "$OUT")"; NAME="$(basename "$OUT")"
+mkdir -p "$PARENT" || die "cannot create $PARENT"
+TMP="$(mktemp -d "$PARENT/.convert-$NAME.XXXXXX")" || die "mktemp failed in $PARENT"
+trap 'rm -rf "$TMP"' EXIT
+"$CLI" transform --offline --input-zip "$ZIP" --transform-zip "$HERE/pi.zip" --data-group "Property Improvement" \
+  --output-zip "$TMP/pi.zip" >"$TMP/pi.log" 2>&1 || die "transform (Property Improvement) failed: $(grep -v '^\s*$' "$TMP/pi.log" | tail -1)"
+LIST="$(unzip -l "$TMP/pi.zip" 2>/dev/null)" || die "unreadable transform output"
+case "$LIST" in *property_improvement_1.json*) ;; *) false ;; esac \
+  || die "no property_improvement written (all permits out of scope)"
+"$CLI" transform --offline --input-zip "$ZIP" --transform-zip "$HERE/seed.zip" --data-group Seed \
+  --output-zip "$TMP/seed.zip" >"$TMP/seed.log" 2>&1 || die "transform (Seed) failed: $(grep -v '^\s*$' "$TMP/seed.log" | tail -1)"
+D="$TMP/props/$NAME"; mkdir -p "$D"
+unzip -q -o -j "$TMP/seed.zip" -d "$D" && unzip -q -o -j "$TMP/pi.zip" -d "$D" || die "unzip failed"
+[ -f "$D/$SEED_CID.json" ] || die "Seed root $SEED_CID.json not written (lexicon Seed CID changed?)"
+"$PY" -I "$VENDOR/common/permit_rid.py" "$TMP/props" >"$TMP/rid.log" 2>&1 \
+  || die "permit_rid failed: $(tail -1 "$TMP/rid.log")"
+rm -rf "$OUT" && mv "$D" "$OUT" || die "cannot move result to $OUT"

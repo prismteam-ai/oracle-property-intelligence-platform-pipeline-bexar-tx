@@ -1,0 +1,108 @@
+diff --git a/scripts/s3.mjs b/scripts/s3.mjs
+index 9b523e0..0f6ddfe 100644
+--- a/scripts/s3.mjs
++++ b/scripts/s3.mjs
+@@ -48,6 +48,10 @@ export function signV4({ method, url, headers = {}, payloadHash = EMPTY_SHA256,
+   return { ...all, authorization: `AWS4-HMAC-SHA256 Credential=${accessKey}/${scope}, SignedHeaders=${names.join(';')}, Signature=${signature}` };
+ }
+ 
++/** Error codes in a 200 CompleteMultipartUpload answer that mean "the server failed, send it again". */
++const RETRY_COMPLETE = new Set(['ServiceUnavailable', 'InternalError', 'SlowDown']);
++const COMPLETE_TRIES = 8;
++
+ export class S3Error extends Error {
+   constructor(op, status, body) {
+     const code = /<Code>([^<]+)<\/Code>/.exec(body ?? '')?.[1];
+@@ -175,10 +179,21 @@ export function s3Client({ endpoint = DEFAULT_ENDPOINT, region = 'us-east-1', ac
+           throw e;
+         }
+         const xml = `<CompleteMultipartUpload>${etags.map((etag, i) => `<Part><PartNumber>${i + 1}</PartNumber><ETag>${etag}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
+-        const res = await send('CompleteMultipartUpload', 'POST', objectUrl(bucket, key, `uploadId=${encode(uploadId)}`), { headers: { 'content-type': 'application/xml' }, body: Buffer.from(xml), timeoutMs: completeTimeoutMs, signal }).catch((e) => Promise.reject(ending(e)));
+-        // S3 may answer 200 with an error document once it has started streaming the response.
+-        if (/<Error>/.test(res.text)) throw ending(new S3Error('CompleteMultipartUpload', 200, res.text));
+-        return { parts: count, size };
++        // S3 may answer 200 with an error document once it has started streaming the response. A
++        // server-side one (Filebase's "ServiceUnavailable: Upload temporarily unavailable. Please
++        // retry.") is sent again with the same UploadId and parts, as S3 documents: up to
++        // COMPLETE_TRIES times (about 6.5 min of backoff) within completeTimeoutMs. Re-sending every
++        // part instead costs hours on a large CAR.
++        const until = Date.now() + completeTimeoutMs;
++        for (let attempt = 1; ; attempt++) {
++          const res = await send('CompleteMultipartUpload', 'POST', objectUrl(bucket, key, `uploadId=${encode(uploadId)}`), { headers: { 'content-type': 'application/xml' }, body: Buffer.from(xml), timeoutMs: Math.max(1, until - Date.now()), signal }).catch((e) => Promise.reject(ending(e)));
++          if (!/<Error>/.test(res.text)) return { parts: count, size };
++          const e = ending(new S3Error('CompleteMultipartUpload', 200, res.text));
++          const wait = Math.min(120_000, 5_000 * 2 ** (attempt - 1));
++          if (!RETRY_COMPLETE.has(e.code) || attempt >= COMPLETE_TRIES || Date.now() + wait >= until || signal?.aborted) throw e;
++          log(`CompleteMultipartUpload of ${key} attempt ${attempt}: ${e.message}; sending it again with the same upload in ${wait / 1000} s`);
++          await sleep(wait);
++        }
+       } finally {
+         await handle.close();
+       }
+diff --git a/tests/publication.test.mjs b/tests/publication.test.mjs
+index f6558c1..ba334fd 100644
+--- a/tests/publication.test.mjs
++++ b/tests/publication.test.mjs
+@@ -1429,14 +1429,14 @@ test('an upload whose completion the proxy drops (504) with the object stored is
+   }
+ });
+ 
+-test('an error document in a 200 answer to CompleteMultipartUpload (Filebase ServiceUnavailable) is sent again, not final', async () => {
++test('an error document in a 200 answer to CompleteMultipartUpload (Filebase ServiceUnavailable) completes the same upload again, not final', async () => {
+   let refused = 0;
+   const body = '<Error><Code>ServiceUnavailable</Code><Message>Upload temporarily unavailable. Please retry.</Message></Error>';
+   const f = await s3Fixture({ respond: ({ op }) => (op === 'CompleteMultipartUpload' && refused++ === 0 ? { status: 200, body } : undefined) });
+   try {
+     await transferArchiveViaS3(f.target('archive', f.index.cid), f.deps);
+-    assert.equal(f.s3.requests.filter((r) => r.op === 'CreateMultipartUpload').length, 2, 'sent twice');
+-    assert.match(f.logs.join('\n'), /failed \(S3 CompleteMultipartUpload: HTTP 200 ServiceUnavailable.*\); sending it again/);
++    assert.equal(f.s3.requests.filter((r) => r.op === 'CreateMultipartUpload').length, 1, 'the parts are sent once');
++    assert.equal(f.s3.requests.filter((r) => r.op === 'CompleteMultipartUpload').length, 2, 'the completion is sent twice');
+     assert.ok(f.s3.pinned.has(f.index.cid.toString()));
+   } finally {
+     await f.s3.close();
+@@ -1449,6 +1449,7 @@ test('an error document in a 200 answer every time ends after 3 uploads as an or
+   try {
+     await assert.rejects(transferArchiveViaS3(f.target('archive', f.index.cid), f.deps), (e) => !(e instanceof TransferFailed) && /S3 import of .* failed: S3 CompleteMultipartUpload: HTTP 200 ServiceUnavailable/.test(e.message));
+     assert.equal(f.s3.requests.filter((r) => r.op === 'CreateMultipartUpload').length, 3, 'three uploads in all');
++    assert.equal(f.s3.requests.filter((r) => r.op === 'CompleteMultipartUpload').length, 3 * 8, 'each upload completed 8 times');
+   } finally {
+     await f.s3.close();
+   }
+diff --git a/tests/s3.test.mjs b/tests/s3.test.mjs
+index bbf2197..03f1cc8 100644
+--- a/tests/s3.test.mjs
++++ b/tests/s3.test.mjs
+@@ -92,6 +92,32 @@ test('the request that ends an upload is marked, so a caller can tell a dropped
+   }
+ });
+ 
++test('a 200 ServiceUnavailable at CompleteMultipartUpload is sent again with the same upload, not by re-sending the parts; other codes are final', async () => {
++  let busy = 2;
++  const unavailable = '<?xml version="1.0"?><Error><Code>ServiceUnavailable</Code><Message>Upload temporarily unavailable. Please retry.</Message></Error>';
++  const s3 = await fakeS3({ respond: ({ op }) => (op === 'CompleteMultipartUpload' && busy-- > 0 ? { status: 200, body: unavailable } : undefined) });
++  try {
++    const logs = [];
++    const client = s3Client({ endpoint: s3.url, accessKey: 'AK', secretKey: 'SK', sleep: fast, log: (m) => logs.push(m) });
++    const file = await tempFile(Buffer.alloc(250, 4));
++    assert.deepEqual(await client.uploadFile('b', 'k', file, { partBytes: 100, parallel: 1 }), { parts: 3, size: 250 });
++    assert.deepEqual(s3.requests.map((r) => r.op), ['CreateMultipartUpload', 'UploadPart', 'UploadPart', 'UploadPart', 'CompleteMultipartUpload', 'CompleteMultipartUpload', 'CompleteMultipartUpload']);
++    assert.equal(new Set(s3.requests.filter((r) => r.op === 'CompleteMultipartUpload').map((r) => r.query)).size, 1, 'one UploadId throughout');
++    assert.deepEqual(s3.objects.get('b/k').body, readFileSync(file));
++    assert.equal(logs.filter((m) => /CompleteMultipartUpload of k attempt/.test(m)).length, 2);
++  } finally {
++    await s3.close();
++  }
++  const s3b = await fakeS3({ respond: ({ op }) => (op === 'CompleteMultipartUpload' ? { status: 200, body: '<Error><Code>InvalidPart</Code></Error>' } : undefined) });
++  try {
++    const client = s3Client({ endpoint: s3b.url, accessKey: 'AK', secretKey: 'SK', sleep: fast });
++    await assert.rejects(client.uploadFile('b', 'k', await tempFile(Buffer.alloc(250, 5)), { partBytes: 100 }), (e) => e.phase === 'complete' && e.status === 200 && e.code === 'InvalidPart');
++    assert.equal(s3b.requests.filter((r) => r.op === 'CompleteMultipartUpload').length, 1);
++  } finally {
++    await s3b.close();
++  }
++});
++
+ test('filebaseS3 takes the workflow\'s Filebase keys and s3.filebase.com unless told otherwise', () => {
+   assert.throws(() => filebaseS3({}), /access key and secret are required/);
+   assert.ok(filebaseS3({ FILEBASE_ACCESS_KEY: 'a', FILEBASE_SECRET_KEY: 'b' }).uploadFile);

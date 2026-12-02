@@ -1,0 +1,10 @@
+import { attach, pickMgoTab } from "../mgo/lib.mjs";
+const { browser, context } = await attach();
+const page = await pickMgoTab(context);
+console.log(page.url());
+const links = await page.$$eval("a", as => as.map(a => a.href).filter(h => /project|permit|detail/i.test(h)).slice(0, 15));
+console.log(links);
+const html = await page.content();
+const m = html.match(/[^"' ]*(project-detail|projectdetail|cp\/project)[^"' ]*/gi);
+console.log(m && [...new Set(m)].slice(0, 15));
+process.exit(0);

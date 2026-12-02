@@ -1,0 +1,332 @@
+#!/Users/utkuozdil/bexar-data/venv/bin/python3 -I
+"""sa-permits build: capture -> dedupe -> scope -> BCAD link -> one prepared ZIP per property.
+
+  build <capture-root> <work-dir>
+
+Reads ONLY completed windows of the San Antonio Legacy export capture: <capture-root>/state.json
+entries with status "done" whose XLSX sha256 equals its receipt (raw/export/<file>.receipt.json).
+Running, pending, retry, failed and split-parent windows are ignored, so in-progress XLSX files are
+never read. Optional detail pages (raw/detail/<A/P#>.html) are used only when their receipt exists
+and its sha256 matches.
+
+Pipeline (vendor/oracle-bexar/sa-permits, see CHANGES.md for every difference):
+  1. dedupe    = scripts/sa_dedupe.py rules (one row per A/P #, first window wins; drop rows whose
+                 A/P # is a published permit_number / request_identifier in
+                 pi_property_improvement.parquet; list Accela copies of Legacy permits)
+  2. scope     = scripts/build-prepared.py: Iss. Date <= 2020-11-29
+  3. link      = scripts/build-prepared.py rules 1/2 against the situs TSV of
+                 common/atlas_index.py (local Atlas county tables)
+  4. published = local equivalent of scripts/fetch-published.py (lib/published_local.py)
+  5. prepared  = scripts/build-prepared.py ZIP layout, written <pid>.zip.tmp -> <pid>.zip
+
+Writes only inside <work-dir>: prepared/*.zip, build-report.json, unlinked.jsonl, situs.tsv,
+dedupe/{report.json,kept_ap_numbers.txt,dropped.jsonl,accela_copies_to_drop.json}.
+Prints one JSON summary line on stdout.
+"""
+import collections
+import csv
+import datetime
+import glob
+import hashlib
+import json
+import os
+import sys
+import time
+import zipfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+VENDOR = os.path.join(HERE, "..", "..", "vendor", "oracle-bexar")
+sys.path.insert(0, os.path.join(HERE, "lib"))
+sys.path.insert(0, os.path.join(VENDOR, "sa-permits", "scripts"))
+sys.path.insert(0, os.path.join(VENDOR, "common"))
+from xlsx_rows import rows as xlsx_rows  # noqa: E402  (vendored, unchanged)
+import atlas_index  # noqa: E402  (vendored, unchanged)
+import published_local  # noqa: E402
+import situs_link  # noqa: E402
+import pyarrow.parquet as pq  # noqa: E402
+
+DATA = os.path.expanduser("~/bexar-data")
+ATLAS = os.environ.get("BEXAR_ATLAS_DIR", os.path.join(DATA, "atlas", "permits"))
+SEEDS = os.environ.get("BEXAR_SEEDS", os.path.join(DATA, "converted", "_work", "published-seeds.jsonl"))
+LEXICON = os.environ.get("BEXAR_LEXICON_DIR", os.path.join(DATA, "converted", "_work", "lexicon"))
+PUBLISHED_PI = os.path.join(ATLAS, "pi_property_improvement.parquet")
+BOUNDARY = datetime.date(2020, 11, 29)
+# Existing situs index to link against instead of regenerating it from the Atlas county tables.
+SITUS_TSV = os.environ.get("BEXAR_SITUS_TSV")
+# Link file (JSONL {"ap_number", "bcad_prop_id", "rule"}, optionally gzipped): when set, rows link ONLY by this
+# file (basis = its rule) and every other row is skipped (counted as not_in_links_file). Used to add links made
+# by a later, separately checked rule without rebuilding the permits the earlier rules already linked.
+LINKS_FILE = os.environ.get("BEXAR_SA_LINKS_FILE")
+# Link rules: raw = rules 1/2 only (the build before normalization); norm = + USPS-normalized
+# rules 1/2; norm+bare (default) = + rule 3, the suffix-less street key, unique in the same zip.
+MATCH = os.environ.get("BEXAR_SA_MATCH", "norm+bare")
+assert MATCH in situs_link.MATCH_RULES, MATCH
+ZIP_TIME = (1980, 1, 1, 0, 0, 0)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def street_key(r):  # build-prepared.py
+    return ' '.join(r.get(k, '').strip() for k in ('Str#', 'PreDir', 'Str Name', 'Suffix', 'PostDir') if r.get(k, '').strip())
+
+
+def issued(r):  # build-prepared.py (None when unparseable)
+    try:
+        m, d, y = r['Iss. Date'].split('/')
+        return datetime.date(int(y), int(m), int(d))
+    except (ValueError, AttributeError):
+        return None
+
+
+def write_zip(path, files):
+    tmp = path + ".tmp"
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as z:
+        for n, v in sorted(files.items()):
+            zi = zipfile.ZipInfo(n, date_time=ZIP_TIME)
+            zi.compress_type = zipfile.ZIP_DEFLATED
+            zi.external_attr = 0o644 << 16
+            z.writestr(zi, v if isinstance(v, str) else json.dumps(v, indent=1, sort_keys=True))
+    os.replace(tmp, path)
+
+
+def write_json(path, obj, **kw):
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(obj, f, **kw)
+    os.replace(tmp, path)
+
+
+def main(argv):
+    if len(argv) != 3:
+        print("usage: build <capture-root> <work-dir>", file=sys.stderr)
+        return 2
+    t0 = time.time()
+    root, work = os.path.abspath(os.path.expanduser(argv[1])), os.path.abspath(os.path.expanduser(argv[2]))
+    if work == root or work.startswith(root + os.sep):
+        print("work-dir must be outside the capture root", file=sys.stderr)
+        return 2
+    prepared = os.path.join(work, "prepared")
+    dd = os.path.join(work, "dedupe")
+    os.makedirs(prepared, exist_ok=True)
+    os.makedirs(dd, exist_ok=True)
+
+    # ---- capture state (atomic os.replace by full_capture.py; read once) ----
+    state = json.load(open(os.path.join(root, "state.json")))["windows"]
+    try:
+        progress = json.load(open(os.path.join(root, "progress.json")))
+    except (OSError, ValueError):
+        progress = {}
+    status = collections.Counter(w.get("status") for w in state.values())
+    report = collections.Counter()
+    windows_used, windows_bad = [], []
+
+    # ---- 3. situs index from the local Atlas county tables (atlas_index.py) ----
+    if SITUS_TSV:
+        situs_tsv = os.path.abspath(os.path.expanduser(SITUS_TSV))
+    else:
+        situs_tsv = os.path.join(work, "situs.tsv")
+        atlas_index.write_situs_tsv(ATLAS, situs_tsv + ".tmp")
+        os.replace(situs_tsv + ".tmp", situs_tsv)
+    situs_sha256 = sha256(situs_tsv)
+    index = situs_link.SitusIndex(situs_tsv, MATCH)
+    extra_links = {}
+    if LINKS_FILE:
+        import gzip
+        for line in (gzip.open if LINKS_FILE.endswith(".gz") else open)(LINKS_FILE, "rt"):
+            x = json.loads(line)
+            extra_links[str(x["ap_number"]).strip()] = (str(x["bcad_prop_id"]), x["rule"])
+
+    # ---- 1. dedupe (sa_dedupe.py rules), streamed into 2. scope and 3. link ----
+    t = pq.read_table(PUBLISHED_PI, columns=["permit_number", "request_identifier"])
+    pub = {str(x).strip() for x in t.column("permit_number").to_pylist()} | \
+          {str(x).strip() for x in t.column("request_identifier").to_pylist()}
+    del t
+    raw = os.path.join(root, "raw")
+    seen, dropped, kept = set(), [], []
+    linked = collections.defaultdict(list)  # pid -> [row as JSON text] (keeps peak memory low)
+    unl_path = os.path.join(work, "unlinked.jsonl")
+    unl = open(unl_path + ".tmp", "w")
+    links_path = os.path.join(work, "links.jsonl")
+    lnk = open(links_path + ".tmp", "w")
+    for k, w in sorted(state.items()):
+        if w.get("status") != "done":
+            continue
+        f = os.path.join(root, w["file"])
+        rp = f + ".receipt.json"
+        try:
+            rec = json.load(open(rp))
+            ok = rec.get("sha256") == sha256(f)
+        except (OSError, ValueError):
+            ok = False
+        if not ok:
+            windows_bad.append(k)
+            continue
+        it = list(xlsx_rows(f))
+        if not it:
+            windows_bad.append(k)
+            continue
+        windows_used.append({"window": k, "file": w["file"], "sha256": rec["sha256"], "rows": len(it) - 1})
+        hdr = it[0]
+        for i, vals in enumerate(it[1:], start=2):
+            report["input_rows"] += 1
+            r = {h: (vals[j] if j < len(vals) and vals[j] is not None else '') for j, h in enumerate(hdr)}
+            n = str(r["A/P #"]).strip()
+            if n in seen:
+                report["duplicate_rows_within_capture"] += 1
+                continue
+            seen.add(n)
+            d = issued(r)
+            if d and d >= datetime.date(2020, 11, 30):
+                report["issued_on_or_after_2020_11_30"] += 1
+            if n in pub:
+                dropped.append({"ap": n, "reason": "in_published_permits", "window": k})
+                continue
+            kept.append(n)
+            r['_source'] = {'file': rec['file'], 'sha256': rec['sha256'], 'xlsx_row': i, 'captured_at': rec['captured_at']}
+            # ---- 2. scope and 3. link (build-prepared.py) ----
+            if d is None:
+                report["out_of_scope_no_issue_date"] += 1
+                continue
+            if d > BOUNDARY:
+                report["out_of_scope_issued_after_2020_11_29"] += 1
+                continue
+            k_, z = street_key(r), r['Zip'].strip()
+            if LINKS_FILE:
+                if n not in extra_links:
+                    report["not_in_links_file"] += 1
+                    continue
+                pid_, basis = extra_links[n]
+                report[f'linked:{basis}'] += 1
+                linked[pid_].append(json.dumps(r))
+                lnk.write(json.dumps({'permit_number': n, 'pid': pid_, 'basis': basis, 'key': k_, 'zip': z}) + "\n")
+                continue
+            # link rules: lib/situs_link.py (raw -> USPS-normalized -> bare street key + zip)
+            cands, basis, reason = index.link(k_, z, bool(r['Str#'].strip()))
+            if reason is None:
+                report[f'linked:{basis}'] += 1
+                linked[cands[0]].append(json.dumps(r))
+                lnk.write(json.dumps({'permit_number': n, 'pid': cands[0], 'basis': basis, 'key': k_, 'zip': z}) + "\n")
+            else:
+                report[f'unlinked:{reason}'] += 1
+                unl.write(json.dumps({'permit_number': r['A/P #'], 'reason': reason, 'candidates': cands, 'key': k_,
+                                      'zip': z, 'source': r['_source']}) + "\n")
+    unl.close()
+    lnk.close()
+    del pub
+    acc_drop, acc_rows = [], 0
+    for f in sorted(glob.glob(os.path.join(root, "accela", "*.csv"))):
+        for r in csv.DictReader(open(f, encoding="utf-8", errors="replace")):
+            acc_rows += 1
+            rn = r.get("Record Number", "")
+            if "-" in rn and rn.split("-", 1)[1].strip() in seen:
+                acc_drop.append({"accela_record": rn, "legacy_ap": rn.split("-", 1)[1].strip(),
+                                 "type": r.get("Record Type"), "file": os.path.basename(f)})
+    with open(os.path.join(dd, "kept_ap_numbers.txt.tmp"), "w") as f:
+        f.write("\n".join(kept) + "\n")
+    os.replace(os.path.join(dd, "kept_ap_numbers.txt.tmp"), os.path.join(dd, "kept_ap_numbers.txt"))
+    with open(os.path.join(dd, "dropped.jsonl.tmp"), "w") as f:
+        for d in dropped:
+            f.write(json.dumps(d) + "\n")
+    os.replace(os.path.join(dd, "dropped.jsonl.tmp"), os.path.join(dd, "dropped.jsonl"))
+    write_json(os.path.join(dd, "accela_copies_to_drop.json"), acc_drop, indent=0)
+    dedupe_rep = {"rows_unique": len(seen), "duplicate_rows_within_capture": report["duplicate_rows_within_capture"],
+                  "dropped_in_published": len(dropped), "kept": len(kept),
+                  "issued_on_or_after_2020_11_30": report["issued_on_or_after_2020_11_30"],
+                  "accela_rows_compared": acc_rows, "accela_copies_of_legacy_to_drop": len(acc_drop)}
+    write_json(os.path.join(dd, "report.json"), dedupe_rep, indent=1)
+    del seen, kept
+
+    os.replace(unl_path + ".tmp", unl_path)
+    os.replace(links_path + ".tmp", links_path)
+    del index
+
+    # ---- 4. published Seed + property records (local) ----
+    pub_recs = published_local.load(sorted(linked), SEEDS, os.path.join(ATLAS, "county_property.parquet"), LEXICON)
+
+    # ---- 5. prepared ZIPs (build-prepared.py layout) ----
+    det_dir = os.path.join(raw, "detail")
+    built, keep = [], set()
+    for pid in sorted(linked):
+        if pid not in pub_recs:
+            report['skipped_no_published_record_or_no_permit'] += 1
+            report['permits_skipped_no_published_record'] += len(linked[pid])
+            continue
+        p = pub_recs[pid]
+        caps = [{'name': 'property', 'path': 'captures/property.json'}, {'name': 'permits', 'path': 'captures/permits.json'}]
+        files = {'parcel.json': p['parcel'], 'address.json': p['address'], 'captures/property.json': p['property']}
+        details = []
+        rows_ = [json.loads(x) for x in linked[pid]]
+        for r in rows_:
+            ap_ = r['A/P #']
+            h = os.path.join(det_dir, ap_ + '.html')
+            if os.path.exists(h + '.receipt.json'):
+                try:
+                    html = open(h, encoding='utf-8').read()
+                    good = json.load(open(h + '.receipt.json')).get('sha256') == hashlib.sha256(html.encode()).hexdigest()
+                except (OSError, ValueError):
+                    good = False
+                if good:
+                    name = f'detail_{ap_.lower()}'
+                    details.append(name)
+                    caps.append({'name': name, 'path': f'captures/{name}.html'})
+                    files[f'captures/{name}.html'] = html
+        files['captures/permits.json'] = {'bcad_prop_id': pid, 'details': details, 'rows': rows_}
+        files['captures.json'] = {'version': 2, 'captures': caps}
+        zp = os.path.join(prepared, f'{pid}.zip')
+        write_zip(zp, files)
+        keep.add(f'{pid}.zip')
+        report['permits_in_prepared'] += len(linked[pid])
+        report['details_in_prepared'] += len(details)
+        built.append({'pid': pid, 'property_cid': p['property_cid'], 'permits': [r['A/P #'] for r in rows_], 'details': details})
+    stale = 0
+    for f in os.listdir(prepared):
+        if f not in keep:
+            os.remove(os.path.join(prepared, f))
+            stale += 1
+
+    linked_by_basis = {k.split(':', 1)[1]: v for k, v in sorted(report.items()) if k.startswith('linked:')}
+    linked_n = sum(linked_by_basis.values())
+    summary = {
+        "track": "sa-permits",
+        "capture_root": root,
+        "capture_complete": bool(progress.get("complete")) and status.get("pending", 0) + status.get("retry", 0) + status.get("running", 0) == 0,
+        "capture_window_status": dict(status),
+        "windows_used": len(windows_used),
+        "windows_skipped_receipt_mismatch": len(windows_bad),
+        "input_rows": report["input_rows"],
+        "duplicate_rows_within_capture": report["duplicate_rows_within_capture"],
+        "dropped_in_published": len(dropped),
+        "out_of_scope": report["out_of_scope_issued_after_2020_11_29"] + report["out_of_scope_no_issue_date"],
+        "linked": linked_n,
+        "linked_by_basis": linked_by_basis,
+        "match_rules": MATCH,
+        "links_file": {"path": LINKS_FILE, "sha256": sha256(LINKS_FILE), "rows": len(extra_links),
+                       "not_in_links_file": report["not_in_links_file"]} if LINKS_FILE else None,
+        "situs_tsv": {"path": situs_tsv, "sha256": situs_sha256, "regenerated": not SITUS_TSV},
+        "ambiguous": report["unlinked:ambiguous"] + report["unlinked:ambiguous-normalized"] + report["unlinked:ambiguous-bare"],
+        "unmatched": report["unlinked:unmatched"] + report["unlinked:no-street-number"],
+        "unlinked_by_reason": {k.split(':', 1)[1]: v for k, v in sorted(report.items()) if k.startswith('unlinked:')},
+        "linked_properties": len(linked),
+        "skipped_no_published_record": report['skipped_no_published_record_or_no_permit'],
+        "prepared_zips": len(built),
+        "permits_in_prepared": report['permits_in_prepared'],
+        "stale_files_removed": stale,
+        "seconds": round(time.time() - t0, 1),
+    }
+    write_json(os.path.join(work, "build-report.json"),
+               {"summary": summary, "report": dict(sorted(report.items())), "dedupe": dedupe_rep,
+                "windows_used": windows_used, "windows_skipped_receipt_mismatch": windows_bad,
+                "inputs": {"atlas": ATLAS, "seeds": SEEDS, "lexicon": LEXICON, "published_pi": PUBLISHED_PI},
+                "built": built, "unlinked_file": "unlinked.jsonl", "links_file": "links.jsonl"}, indent=1)
+    print(json.dumps(summary))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

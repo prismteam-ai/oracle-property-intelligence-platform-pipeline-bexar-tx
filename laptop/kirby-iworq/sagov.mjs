@@ -1,0 +1,11 @@
+import { chromium } from "playwright-core";
+const b = await chromium.connectOverCDP("http://127.0.0.1:9333");
+const ctx = b.contexts()[0];
+let page = ctx.pages().find(p => p.url().includes("sa.gov"));
+if (!page) page = await ctx.newPage();
+const r = await page.goto("https://www.sa.gov/Directory/Departments/OCC", { waitUntil: "load" });
+await page.waitForTimeout(4000);
+console.log("status", r && r.status(), await page.title());
+const links = await page.locator("a").evaluateAll(as => as.map(a => (a.innerText.trim().replace(/\s+/g," ")+" -> "+a.href)).filter(s => /archiv|record|permit|histor|digital|collection/i.test(s)));
+console.log(links.slice(0,40).join("\n"));
+process.exit(0);

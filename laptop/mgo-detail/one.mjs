@@ -1,0 +1,15 @@
+import { attach } from "../mgo/lib.mjs";
+const uid = process.argv[2];
+const { context } = await attach();
+const page = await context.newPage();
+const respP = page.waitForResponse(r => r.url().includes("/api/v3/cp/project/by-uid/"), { timeout: 90000 });
+await page.goto(`https://www.mgoconnect.org/cp/project-details/${uid}`, { waitUntil: "domcontentloaded", timeout: 90000 });
+const resp = await respP;
+const body = await resp.text();
+console.log(resp.status(), body.length);
+console.log(body.slice(0, 4000));
+await page.waitForTimeout(4000);
+const txt = await page.evaluate(() => document.body.innerText);
+console.log("----PAGE----\n" + txt.slice(0, 2500));
+await page.close();
+process.exit(0);

@@ -1,0 +1,12 @@
+# Bexar scripts from Amp thread T-01a23044-3806-76fd-8c2e-3325fd3d63e3
+
+Item 2: City of San Antonio AGOL Permits_Issued (CoSAGIS_Opendata) X/Y → still-unlinked BuildSA permits, point-in-parcel + class A rule (link tag `cosa_permits_issued_xy`).
+Expected layout at run time: `<base>/cosa-share/` (builder inputs), `<base>/agol/pages/` (Permits_Issued OBJECTID pages), `<base>/cosa-run/` (these scripts, plus `lib/addr_norm.py` from the builder thread T-01a21a84-14a0-7395-a057-3f6eebe9e7b0's sa-permits lib, which is not included because this orb did not change it). Needs pyarrow.
+
+| Path | What it does | Source / data group |
+|---|---|---|
+| cosa-permits-issued-xy/pip_points.py | Point-in-parcel: for every distinct AGOL X/Y of the listed permits, queries maps.bexar.org Parcels/MapServer/0 (PropID, Situs only, ~0.3 s pacing, retries) and appends one receipt line per point (URL, params, HTTP status, sha256, fetched_at, parcels); resumable, can seed from the builder's pip_partial.jsonl | COSA AGOL Permits_Issued × BCAD parcels (BuildSA still-unlinked and #236 holdout) |
+| cosa-permits-issued-xy/classA.py | Class A linker. `unlinked` mode: joins still-unlinked BuildSA permits to Permits_Issued, links when all points fall in exactly one active county7 parcel and the BuildSA printed address and every AGOL address match the County situs (house number + street, addr_norm; zip may differ; omitted directional allowed); writes links.jsonl + summary.json with first-permit counts vs #236, part 7 and held sets. `holdout` mode: same rule on #236 BuildSA permits (source_host aca-prod.accela.com) and reports agreement with the published parcel | BuildSA (Accela) / COSA AGOL Permits_Issued / county7 atlas / #236 |
+| cosa-permits-issued-xy/alt.py | Analysis only: what class A would yield if parcels missing from county7 were allowed, matching against live BCAD situs (city/state stripped) | BuildSA / COSA AGOL / BCAD live parcels |
+| cosa-permits-issued-xy/diag.py | Analysis only: classifies point-in-parcel hits whose PropID is absent from county7 (blank situs, address present under another PropID, address absent) and their PropID ranges | BCAD live parcels vs county7 atlas |
+| cosa-permits-issued-xy/why.py | Analysis only: samples #236 BuildSA holdout permits whose AGOL address fails the situs match, to show the failure pattern (missing or different street suffix) | #236 BuildSA holdout / COSA AGOL |

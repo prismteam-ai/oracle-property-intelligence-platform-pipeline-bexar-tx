@@ -1,0 +1,13 @@
+import { chromium } from "playwright-core";
+const b = await chromium.connectOverCDP("http://127.0.0.1:9333");
+const ctx = b.contexts()[0];
+const page = ctx.pages().find(p => p.url().includes("kirby.portal.iworq.net"));
+console.log("url", page.url(), "title", await page.title());
+console.log("bookmarks/history sanity: pages", ctx.pages().length);
+const opts = await page.$$eval("select option", os => os.map(o => ({v:o.value,t:o.textContent.trim()})));
+console.log("options", JSON.stringify(opts));
+const forms = await page.$$eval("form", fs => fs.map(f => ({action:f.action, method:f.method, inputs:[...f.elements].map(e=>e.name+":"+e.type)})));
+console.log("forms", JSON.stringify(forms));
+const challenge = await page.$$eval("iframe", fs => fs.map(f=>f.src).filter(s=>/captcha|challenge|turnstile/i.test(s)));
+console.log("challenge iframes", JSON.stringify(challenge));
+await b.close().catch(()=>{});
